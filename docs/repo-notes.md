@@ -16,7 +16,7 @@ Authors: `Zoe Faltibà <zoefaltiba@gmail.com>` — the **actively maintained**
 production track. We deliberately do **not** use the old Orlovsky / RGB-WG
 v0.12 line.
 
-## btq-ag/btq-core (BTQ node, 0.3.2)
+## btq-ag/btq-core (BTQ node, 0.4.0)
 
 A **Bitcoin Core fork** (C/C++ autotools). Built externally; RGB-PQ talks to it
 over JSON-RPC. Provides:

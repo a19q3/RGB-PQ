@@ -8,7 +8,7 @@
 #   rgb-protocol/rgb-consensus  v0.11.1-rc.10  (Rust, lib rgbcore)
 #   rgb-protocol/rgb-ops        v0.11.1-rc.10  (Rust, lib rgbstd)
 #   rgb-protocol/rgb-schemas    v0.11.1-rc.10  (Rust, lib schemata)
-#   btq-ag/btq-core             0.3.2          (C/C++ node, built separately)
+#   btq-ag/btq-core             0.4.0          (C/C++ node, built separately)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

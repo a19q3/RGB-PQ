@@ -38,7 +38,7 @@ This is **not** Bitcoin mainnet post-quantum RGB. See `SECURITY.md`.
 |---|---|---|---|---|
 | `rgb-protocol/rgb-consensus` | RGB consensus core | Rust | `0.11.1-rc.10` | `rgbcore` |
 | `rgb-protocol/rgb-ops` | RGB stdlib / containers / stock / indexers | Rust | `0.11.1-rc.10` | `rgbstd` (+ `rgbinvoice`) |
-| `btq-ag/btq-core` | BTQ node (Bitcoin Core fork): P2MR, Dilithium, RPC, regtest | C/C++ (autotools) | `0.3.2` | `btqd` / `btq-cli` |
+| `btq-ag/btq-core` | BTQ node (Bitcoin Core fork): P2MR, Dilithium, RPC, regtest | C/C++ (autotools) | `0.4.0` | `btqd` / `btq-cli` |
 
 These are the **Zoe Paltiba / `rgb-protocol` production-track** stack (Cargo
 `authors = ["Zoe Faltibà <zoefaltiba@gmail.com>"]`), **not** the old
