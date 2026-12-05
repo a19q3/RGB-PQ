@@ -373,6 +373,11 @@ exercised. This is documented in `docs/local-e2e.md`.
   unavoidable (preferred: no RGB edit, map at adapter).
 - No silent downgrade to non-PQ ownership: `BtqP2mrSeal.owner_algo` is a
   supported-PQ-only enum; secp256k1 ownership is rejected where PQ is required.
+  The label is not trusted on its own. BTQ consensus executes whatever leaf a
+  witness reveals, so `SealResolver::verify_pq_spend` accepts a close only if
+  the spending input uses the canonical Dilithium leaf and its control block
+  rebuilds the seal's whole tree to the on-chain program. A tree with any other
+  leaf is rejected however the seal is labelled.
 - No implicit default network: `BtqChainId` must be specified.
 - No ambiguous treatment of Bitcoin / BTQ / Taproot / ordinary RGB seals:
   enforced by domain separation + typed seals + tests.

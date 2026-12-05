@@ -19,6 +19,7 @@ RGB-PQ = RGB consensus (rgb-protocol v0.11.1-rc.10)
 - [What this is](#what-this-is)
 - [Architecture](#architecture)
 - [The two commitment schemes](#the-two-commitment-schemes)
+- [What makes a close a valid PQ seal](#what-makes-a-close-a-valid-pq-seal)
 - [Why this stack](#why-this-stack)
 - [Quick start](#quick-start)
 - [Repository layout](#repository-layout)
@@ -88,15 +89,15 @@ Dilithium leaf), not to the whole system. See
 │  │  rgb-pq-resolver  SealResolver→SealState · ResolveWitness bridge│ │
 │  │       │                                                         │ │
 │  │       ▼                                                         │ │
-│  │  rgb-pq-rgb     real RGB NIA issuance / consignment validation  │ │
+│  │  rgb-pq-rgb     real RGB NIA issuance / PQ-checked acceptance   │ │
 │  │  rgb-pq-tx      BTQ tx construction helpers                     │ │
 │  │  rgb-pq-bench   verification-latency microbenchmarks            │ │
 │  └─────────────────────────────────────────────────────────────────┘ │
 │                                ▲                                     │
 │                                │                                     │
 │  ┌─────────────────────── tests/rgb-pq-e2e ────────────────────────┐ │
-│  │  deterministic offline flow  +  live BTQ regtest close           │ │
-│  │  (opret + p2mr-ret, both live-verified)                         │ │
+│  │  deterministic offline flow  +  live BTQ regtest close          │ │
+│  │  (opret, p2mr-ret and non-PQ close rejection, live-verified)    │ │
 │  └─────────────────────────────────────────────────────────────────┘ │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -172,6 +173,43 @@ transaction. [P2MR-ret placement and RGB DBC](docs/p2mr-ret-dbc.md)
 | Merkle math | none | Tapleaf + Tapbranch (BIP-340 tagged, verified vs node) |
 | Live-verified | ✓ | ✓ (root matches node byte-for-byte) |
 
+## What makes a close a valid PQ seal
+
+A seal carries `owner_algo = Dilithium2`, but a label is not evidence. BTQ
+consensus runs whatever leaf the spending witness reveals, so a tree that
+contains `OP_TRUE` next to the Dilithium leaf is spendable by anyone, and the
+node will confirm it.
+
+`SealResolver` therefore reads the witness of the input that spends the seal
+and rebuilds the whole tree before it reports `ClosedValid`:
+
+| Check | Opret | P2MR-ret |
+|---|---|---|
+| Leaf is the canonical Dilithium public-key-hash leaf, pubkey hashes to it, key/signature sizes match `owner_algo` | ✓ | ✓ |
+| Signature carries `SIGHASH_ALL`, so the signer authorised every output | ✓ | ✓ |
+| Control byte is `0xc1`, control block rebuilds the on-chain program | single leaf, no sibling | exactly one sibling: the commitment leaf of the expected precommitment |
+| Commitment names the transition being validated (`with_expected_mpc`) | RGB-PQ payload in the closing tx | precommitment leaf |
+
+Any other shape is `ClosedInvalid`. This includes the `OP_TRUE` tree above,
+whether it is spent through `OP_TRUE` or through the Dilithium leaf, and any
+close resolved without the expected transition commitment. The live e2e
+closes such a tree both ways on a real node and checks the rejection
+(`live_rejects_non_pq_seal_closures`).
+
+An open seal cannot be checked this way, because a P2MR program hides its
+leaves until the output is spent. `OpenUnspent` confirms the outpoint and its
+program only.
+
+### Receiving a transfer
+
+`accept_pq_transfer` is the entry point for a recipient. It runs RGB's
+consignment validation and then resolves every outpoint consumed anywhere in
+the disclosed history against its witness, requiring one PQ seal proof per
+outpoint and `ClosedValid` for each. A missing, extra or duplicated proof, a
+non-PQ closure, or an unconfirmed witness rejects the transfer before any
+state reaches `Stock`. `validate_consignment` runs RGB validation only and
+cannot accept a transfer.
+
 ## Why this stack
 
 - Uses the actively maintained **`rgb-protocol` v0.11.1-rc.10** production
@@ -245,11 +283,11 @@ ARCHITECTURE.md           verified API map with file:line refs into upstream
 | Crate | Role | Key types |
 |---|---|---|
 | `rgb-pq-core` | errors + domain-sep + DoS limits | `RgbPqError`, `VerifyLimits`, `DoSError`, `BudgetGuard`, `Domain` |
-| `rgb-pq-seal` | canonical seal | `BtqP2mrSeal`, `BtqChainId`, `PqSigAlgo`, `CommitmentLocator`, `ConfirmationPolicy` |
+| `rgb-pq-seal` | canonical seal | `BtqP2mrSeal`, `BtqChainId`, `PqSigAlgo` (incl. `canonical_pkh_leaf`/`canonical_pkh_leaf_hash`), `CommitmentLocator`, `ConfirmationPolicy` |
 | `rgb-pq-commit` | commitment binding | `RgbPqCommitment` (opret), `P2mrRetTree`/`verify_p2mr_ret` (p2mr-ret), `compute_tapleaf_hash`/`compute_tapbranch_hash` |
 | `rgb-pq-chain` | chain backend | `BtqChainBackend`, `BtqRpcClient`, `MemIndexer`, `SqliteIndexer` |
-| `rgb-pq-resolver` | seal resolution | `SealResolver`, `SealState`, `BtqWitnessResolver` (`ResolveWitness`) |
-| `rgb-pq-rgb` | RGB integration | `issue_nia_to_btq_seal`, `validate_consignment` |
+| `rgb-pq-resolver` | seal resolution | `SealResolver` (`with_expected_mpc` required), `SealState`, `BtqWitnessResolver` (`ResolveWitness`) |
+| `rgb-pq-rgb` | RGB integration | `issue_nia_to_btq_seal`, `accept_pq_transfer`, `PqSealProof` |
 | `rgb-pq-tx` | tx helpers | `BtqTxOps`, `append_opret_commitment`, `seal_from_p2mr` |
 | `rgb-pq-bench` | benchmarks | `run_suite`, `BenchResult` |
 
@@ -267,7 +305,8 @@ ordering:
 5. signp2mrtransaction <hex> <p2mr_id>         → signed (P2MR/Dilithium witness)
 6. sendrawtransaction <signed_hex>             → close txid
 7. generatetoaddress 1 <miner>                 → confirm close
-8. verify commitment on chain + inclusion proof
+8. resolve: Dilithium witness + whole tree + commitment to the expected
+   transition + finality, then fetch the inclusion proof
 ```
 
 For P2MR-ret, the test builds and precommits the two-leaf tree before funding.
@@ -299,7 +338,7 @@ Merkle path (O(depth), trivial). See [`docs/verification-budget.md`](docs/verifi
 
 ```bash
 # full unit + property + integration suite
-cargo test --workspace --all-features          # 116 tests
+cargo test --workspace --all-features          # 145 tests
 
 # no-default-features (SQLite off)
 cargo test --workspace --no-default-features
@@ -307,11 +346,12 @@ cargo test --workspace --no-default-features
 # offline e2e (no node needed)
 cargo test -p rgb-pq-e2e -- --nocapture
 
-# live e2e (needs a running btqd; see scripts/e2e-local.sh)
+# live e2e (needs a running btqd; see scripts/e2e-local.sh). The live tests
+# share the node and one of them invalidates a block, so keep them serial.
 RGBPQ_BTQ_RPC=http://127.0.0.1:28543 \
 RGBPQ_BTQ_USER=btq RGBPQ_BTQ_PASS=btqpass \
 RGBPQ_BTQ_CHAIN=bitcoin-quantum-regtest \
-  cargo test -p rgb-pq-e2e -- --nocapture
+  cargo test -p rgb-pq-e2e -- --nocapture --test-threads=1
 ```
 
 ## Configuration
@@ -348,6 +388,10 @@ All gates are green. The workspace is `#![forbid(unsafe_code)]` everywhere.
 - Inclusion proofs (`gettxoutproof`/`verifytxoutproof`)
 - `ResolveWitness` over BTQ RPC
 - P2MR-ret Merkle math matches `btq-core` consensus byte-for-byte
+- PQ seal closure: the resolver accepts a real Dilithium close and rejects
+  consensus-valid closes of a `{Dilithium, OP_TRUE}` tree on a real node
+- `accept_pq_transfer`: a transfer is accepted only with the matching PQ seal
+  proof; missing, unrelated, extra and duplicated proofs are rejected
 
 **Local-only (clearly marked, deterministic, tested):**
 - The regtest node itself (the target)
@@ -359,6 +403,15 @@ Nothing in the security-critical path is mocked.
 ## Known limitations
 
 - Targets BTQ regtest/testnet only — **never** Bitcoin mainnet.
+- An open P2MR seal cannot be authenticated as Dilithium-owned, because its
+  leaves stay hidden until it is spent. PQ ownership is proven at closure.
+- Only the canonical single-key Dilithium public-key-hash leaf is accepted.
+  Dilithium multisig and other PQ policies are not supported yet.
+- Dilithium5 seals cannot be closed: BTQ's `OP_CHECKSIGDILITHIUM` accepts only
+  Dilithium2-sized keys.
+- The resolver does not verify the Dilithium signature or the Merkle inclusion
+  path itself. It relies on the BTQ backend for consensus validity and for the
+  view of the best chain.
 - P2MR-ret commitment leaf uses a plain OP_RETURN-style script; a future
   hardening could use a dedicated unspendable leaf opcode if BTQ adds one.
 - The `ChainNet` mapping (BTQ → RGB stand-in) is documented but not a true
@@ -377,7 +430,11 @@ trust, commitment replay, cross-chain confusion, DoS defence, and the
 
 **Key points:**
 - secp256k1 ownership is **unrepresentable** as a `PqSigAlgo` — never silently
-  downgraded.
+  downgraded — and the seal's algorithm label alone never validates a close:
+  the spending witness must rebuild the whole tree from the canonical
+  Dilithium leaf.
+- A close is valid only for the transition the caller names. Receiving a
+  transfer checks RGB history and every consumed PQ seal in one call.
 - Domain separation prevents cross-chain / cross-seal confusion.
 - Verification time is a security boundary (bounded, fail-closed).
 
@@ -392,9 +449,14 @@ trust, commitment replay, cross-chain confusion, DoS defence, and the
 - [x] ChainNet mapping invariant tests
 - [x] Reorg end-to-end integration test (indexer rollback + live `invalidateblock`)
 - [x] Phase 3 — multi-protocol P2MR commitment tree (`MultiProtocolP2mrTree`)
-- [x] Internal security audit (`docs/audit.md`, 10 findings)
+- [x] Internal security audit (`docs/audit.md`, 11 findings)
 - [x] Dilithium key rotation (`rotate_dilithium_key`, live-verified with real PQ leaf)
 - [x] Strict live e2e: Dilithium leaf + key rotation + reorg simulation + both commitment schemes
+- [x] PQ ownership bound to the spending witness (whole-tree reconstruction)
+- [x] Unified receive path (`accept_pq_transfer`): RGB validation + PQ seal closures
+- [ ] Dilithium multisig and other PQ authorisation policies
+- [ ] Native P2MR deterministic bitcoin commitment (see `docs/p2mr-ret-dbc.md`)
+- [ ] Client-side verification of inclusion proofs against block headers
 
 ## License
 

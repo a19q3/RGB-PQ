@@ -181,6 +181,10 @@ pub enum CommitmentError {
     /// The commitment is bound to the wrong seal.
     #[error("wrong-seal commitment")]
     WrongSeal,
+    /// No expected RGB transition was supplied, so the commitment cannot be
+    /// checked against the state it must commit to.
+    #[error("commitment cannot be authenticated without an expected RGB transition commitment")]
+    Unauthenticated,
     /// The RGB transition id/digest does not match the commitment.
     #[error("commitment does not match RGB transition: expected {expected}, got {actual}")]
     TransitionMismatch {

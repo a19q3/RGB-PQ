@@ -10,7 +10,7 @@ field the resolver needs to verify a seal on chain:
 | `outpoint` | `BtqOutpoint` | txid + vout that will be spent to close the seal |
 | `p2mr_root` | `[u8;32]` | the SegWit v2 witness program (Merkle root) |
 | `script_leaf_hash` | `[u8;32]` | Tapleaf hash of the spending Dilithium leaf |
-| `owner_algo` | `PqSigAlgo` | Dilithium2/5 (secp256k1 not representable) |
+| `owner_algo` | `PqSigAlgo` | Dilithium2/5 (secp256k1 not representable); a label, the spending witness proves it |
 | `commitment_locator` | `CommitmentLocator` | which OP_RETURN output holds the RGB commitment |
 | `confirmation_policy` | `ConfirmationPolicy` | required finality depth |
 

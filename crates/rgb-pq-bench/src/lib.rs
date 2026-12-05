@@ -17,8 +17,8 @@
 //! | `bench_p2mr_leaf_verify` | Tapleaf hash computation |
 //! | `bench_p2mr_ret_commitment_verify` | full P2MR-ret tree + proof verify |
 //! | `bench_dilithium_verify` | (placeholder) PQ signature material handling |
-//! | `bench_resolve_closed_valid` | resolver happy-path latency |
-//! | `bench_resolve_closed_invalid` | resolver rejection latency |
+//! | `bench_resolve_closed_valid` | resolver over a canonical Dilithium Opret close |
+//! | `bench_resolve_closed_invalid` | resolver rejecting a non-PQ close |
 //! | `bench_indexer_reorg_rollback` | indexer rollback latency |
 //! | `bench_full_transfer_verify` | opret + p2mr-ret combined verify |
 
@@ -28,9 +28,14 @@
 
 use std::time::{Duration, Instant};
 
+use bitcoin::{
+    absolute::LockTime, consensus::serialize, script::PushBytesBuf, script::Script,
+    transaction::Version, Amount, TxIn, TxOut, Witness,
+};
 use rgb_pq_chain::{BtqChainBackend, BtqInclusionProof, BtqTx, BtqTxOut, ChainTip, TxStatus};
 use rgb_pq_commit::{
-    build_p2mr_ret_tree_for_seal, compute_tapleaf_hash, verify_p2mr_ret, MpcCommitment,
+    build_p2mr_ret_tree_for_seal, compute_tapbranch_hash, compute_tapleaf_hash, verify_p2mr_ret,
+    MpcCommitment, NodeHash, RgbPqCommitment,
 };
 use rgb_pq_core::{RgbPqResult, VerifyLimits};
 use rgb_pq_resolver::SealResolver;
@@ -84,13 +89,21 @@ impl BenchResult {
     }
 }
 
+/// A canonical Dilithium2 ownership leaf with a fixed sample key.
+fn pq_leaf() -> Vec<u8> {
+    PqSigAlgo::Dilithium2
+        .canonical_pkh_leaf(&[0x42; 1312])
+        .expect("Dilithium2 key length")
+}
+
 /// A sample seal + mpc for benchmarking.
 pub fn bench_seal() -> (BtqP2mrSeal, MpcCommitment) {
+    let leaf_hash = compute_tapleaf_hash(0xc0, &pq_leaf());
     let seal = BtqP2mrSeal::new(
         BtqChainId::BitcoinQuantumRegtest,
         BtqOutpoint::new(BtqTxid::from_bytes([0x11; 32]), 0),
         [0x22; 32],
-        compute_tapleaf_hash(0xc0, &[0x51]),
+        leaf_hash,
         PqSigAlgo::Dilithium2,
         CommitmentLocator::P2mrRetLeaf,
         ConfirmationPolicy::OneConf,
@@ -100,7 +113,7 @@ pub fn bench_seal() -> (BtqP2mrSeal, MpcCommitment) {
 
 /// bench_p2mr_leaf_verify: Tapleaf hash computation.
 pub fn bench_p2mr_leaf_verify(iters: u32) -> BenchResult {
-    let leaf = vec![0x51u8];
+    let leaf = pq_leaf();
     BenchResult::run("bench_p2mr_leaf_verify", iters, || {
         let _ = compute_tapleaf_hash(0xc0, &leaf);
     })
@@ -109,7 +122,7 @@ pub fn bench_p2mr_leaf_verify(iters: u32) -> BenchResult {
 /// bench_p2mr_ret_commitment_verify: full P2MR-ret tree + proof verify.
 pub fn bench_p2mr_ret_commitment_verify(iters: u32) -> BenchResult {
     let (seal, mpc) = bench_seal();
-    let pq_leaf = vec![0x51u8];
+    let pq_leaf = pq_leaf();
     // Precompute the tree to set the seal root, so verify succeeds.
     let tree = build_p2mr_ret_tree_for_seal(seal.chain_id, mpc, &pq_leaf);
     let mut seal = seal;
@@ -131,6 +144,72 @@ pub fn bench_dilithium_verify(iters: u32) -> BenchResult {
     BenchResult::run("bench_dilithium_verify (size budget)", iters, || {
         let _ = limits.check_witness_size(witness.len());
     })
+}
+
+/// A spent Opret seal whose close spends the input through `leaf` with
+/// `control`. With `signed`, the witness is the wallet's canonical
+/// Dilithium2 witness; without it, the witness carries no key or signature.
+/// `sibling` adds a second leaf to the tree.
+fn closed_seal(
+    leaf: &[u8],
+    sibling: Option<NodeHash>,
+    signed: bool,
+) -> (BtqP2mrSeal, MpcCommitment, BtqTx) {
+    let mpc = [0xa5; 32];
+    let leaf_hash = compute_tapleaf_hash(0xc0, leaf);
+    let mut control = vec![0xc1];
+    let mut root = leaf_hash;
+    if let Some(sibling) = sibling {
+        control.extend(sibling);
+        root = compute_tapbranch_hash(&leaf_hash, &sibling);
+    }
+    let seal = BtqP2mrSeal::new(
+        BtqChainId::BitcoinQuantumRegtest,
+        BtqOutpoint::new(BtqTxid::from_bytes([0x11; 32]), 0),
+        root,
+        leaf_hash,
+        PqSigAlgo::Dilithium2,
+        CommitmentLocator::OpretFirst,
+        ConfirmationPolicy::OneConf,
+    );
+    let mut witness = Witness::new();
+    if signed {
+        let mut signature = vec![0x42; PqSigAlgo::Dilithium2.sig_len()];
+        signature.push(0x01);
+        witness.push(&signature);
+        witness.push([0x42; 1312]);
+    }
+    witness.push(leaf);
+    witness.push(&control);
+    let mut payload = PushBytesBuf::new();
+    let _ = payload.extend_from_slice(&RgbPqCommitment::new(&seal, mpc).encode());
+    let tx = bitcoin::Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: seal.outpoint.to_bitcoin().expect("non-null outpoint"),
+            witness,
+            ..TxIn::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::ZERO,
+            script_pubkey: Script::builder()
+                .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+                .push_slice(payload)
+                .into_script(),
+        }],
+    };
+    let spend = BtqTx {
+        txid: tx.compute_txid().to_string(),
+        raw: serialize(&tx),
+        status: TxStatus::Confirmed {
+            height: 100,
+            block_hash: "ab".into(),
+            confirmations: 1,
+            time: 0,
+        },
+    };
+    (seal, mpc, spend)
 }
 
 /// A fake backend for resolver benchmarks.
@@ -167,9 +246,9 @@ impl BtqChainBackend for BenchBackend {
     fn get_spending_tx(&self, _o: &BtqOutpoint) -> RgbPqResult<Option<BtqTx>> {
         Ok(self.spend.clone())
     }
-    fn prove_tx_inclusion(&self, _txid: &str) -> RgbPqResult<BtqInclusionProof> {
+    fn prove_tx_inclusion(&self, txid: &str) -> RgbPqResult<BtqInclusionProof> {
         Ok(BtqInclusionProof {
-            txid: "01".into(),
+            txid: txid.into(),
             block_hash: "ab".into(),
             proof_hex: "00".into(),
         })
@@ -179,31 +258,32 @@ impl BtqChainBackend for BenchBackend {
     }
 }
 
-/// bench_resolve_closed_valid: resolver happy-path latency.
+/// bench_resolve_closed_valid: the resolver over a canonical Dilithium2 Opret
+/// close (witness, full tree, commitment, finality and inclusion lookup).
 pub fn bench_resolve_closed_valid(iters: u32) -> BenchResult {
-    let (seal, _) = bench_seal();
-    // Backend with an unspent output → OpenUnspent (happy path, no spend).
+    let (seal, mpc, spend) = closed_seal(&pq_leaf(), None, true);
     let b = BenchBackend {
-        chain: BtqChainId::BitcoinQuantumRegtest,
-        out: Some(p2mr_out(&seal, false)),
-        spend: None,
+        chain: seal.chain_id,
+        out: Some(p2mr_out(&seal, true)),
+        spend: Some(spend),
     };
-    let r = SealResolver::new(&b);
+    let r = SealResolver::new(&b).with_expected_mpc(mpc);
     BenchResult::run("bench_resolve_closed_valid", iters, || {
         let _ = r.resolve(&seal);
     })
 }
 
-/// bench_resolve_closed_invalid: resolver rejection latency.
+/// bench_resolve_closed_invalid: the resolver rejecting a {Dilithium, OP_TRUE}
+/// tree spent through OP_TRUE (no key, no signature).
 pub fn bench_resolve_closed_invalid(iters: u32) -> BenchResult {
-    let (seal, _) = bench_seal();
-    // Backend on the wrong chain → Unknown (rejection path).
+    let sibling = compute_tapleaf_hash(0xc0, &pq_leaf());
+    let (seal, mpc, spend) = closed_seal(&[0x51], Some(sibling), false);
     let b = BenchBackend {
-        chain: BtqChainId::BitcoinQuantumTestnet,
-        out: Some(p2mr_out(&seal, false)),
-        spend: None,
+        chain: seal.chain_id,
+        out: Some(p2mr_out(&seal, true)),
+        spend: Some(spend),
     };
-    let r = SealResolver::new(&b);
+    let r = SealResolver::new(&b).with_expected_mpc(mpc);
     BenchResult::run("bench_resolve_closed_invalid", iters, || {
         let _ = r.resolve(&seal);
     })
@@ -227,7 +307,7 @@ pub fn bench_indexer_reorg_rollback(iters: u32) -> BenchResult {
 /// bench_full_transfer_verify: opret + p2mr-ret combined verify.
 pub fn bench_full_transfer_verify(iters: u32) -> BenchResult {
     let (seal, mpc) = bench_seal();
-    let pq_leaf = vec![0x51u8];
+    let pq_leaf = pq_leaf();
     let tree = build_p2mr_ret_tree_for_seal(seal.chain_id, mpc, &pq_leaf);
     let mut seal = seal;
     seal.p2mr_root = tree.root;
@@ -270,6 +350,47 @@ fn p2mr_out(seal: &BtqP2mrSeal, spent: bool) -> BtqTxOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgb_pq_core::InvalidSealCloseReason;
+    use rgb_pq_resolver::SealState;
+
+    /// The benchmarks must measure the paths their names claim.
+    #[test]
+    fn bench_fixtures_reach_the_intended_state() {
+        let (seal, mpc, spend) = closed_seal(&pq_leaf(), None, true);
+        let backend = BenchBackend {
+            chain: seal.chain_id,
+            out: Some(p2mr_out(&seal, true)),
+            spend: Some(spend),
+        };
+        assert!(matches!(
+            SealResolver::new(&backend)
+                .with_expected_mpc(mpc)
+                .resolve(&seal)
+                .unwrap(),
+            SealState::ClosedValid { .. }
+        ));
+
+        let sibling = compute_tapleaf_hash(0xc0, &pq_leaf());
+        let (seal, mpc, spend) = closed_seal(&[0x51], Some(sibling), false);
+        let backend = BenchBackend {
+            chain: seal.chain_id,
+            out: Some(p2mr_out(&seal, true)),
+            spend: Some(spend),
+        };
+        let SealState::ClosedInvalid { reason, .. } = SealResolver::new(&backend)
+            .with_expected_mpc(mpc)
+            .resolve(&seal)
+            .unwrap()
+        else {
+            panic!("an OP_TRUE close of a Dilithium-labelled seal must be invalid");
+        };
+        assert_eq!(reason, InvalidSealCloseReason::WrongOwnershipPath);
+
+        let (mut seal, mpc) = bench_seal();
+        let tree = build_p2mr_ret_tree_for_seal(seal.chain_id, mpc, &pq_leaf());
+        seal.p2mr_root = tree.root;
+        assert!(verify_p2mr_ret(&seal, mpc, &pq_leaf()).is_ok());
+    }
 
     #[test]
     fn bench_suite_runs() {

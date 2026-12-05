@@ -18,6 +18,10 @@ experimentation, every item below must be satisfied. Most are **not** done.
 - [ ] Reorg/finality policy reviewed for the target chain depth.
 - [ ] Consignment validation hardened against DoS (large/malformed consignments).
 - [ ] Replay protection across chains (domain separation tests stay green).
+- [ ] Inclusion proofs verified client-side against block headers; today the
+      resolver trusts the backend for the view of the best chain.
+- [ ] PQ authorisation policies beyond the single-key Dilithium leaf, if a
+      wallet needs multisig or similar.
 - [ ] Full integration tests against a long-running BTQ testnet, not just
       regtest.
 
@@ -33,5 +37,11 @@ experimentation, every item below must be satisfied. Most are **not** done.
 - Real RGB issuance + BTQ P2MR/Dilithium + opret commitment + `ResolveWitness`
   bridge — **live-verified** against a built `btqd` regtest node (close tx with
   OP_RETURN commitment mined, confirmed, and inclusion-proofed).
+- A PQ seal is closed validly only when the spending witness is the canonical
+  Dilithium leaf and rebuilds the seal's whole tree, and the commitment names
+  the transition being validated. Consensus-valid closes of a
+  `{Dilithium, OP_TRUE}` tree are rejected on a real node.
+- Transfers are received through `accept_pq_transfer`, which checks the RGB
+  consignment and every consumed PQ seal before anything reaches `Stock`.
 - Deterministic offline e2e passes from a clean checkout (no node needed).
 - See `SECURITY.md` §17 for the full "before real-value deployment" list.

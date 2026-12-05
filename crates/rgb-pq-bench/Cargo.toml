@@ -18,6 +18,7 @@ rgb-pq-seal = { path = "../rgb-pq-seal" }
 rgb-pq-commit = { path = "../rgb-pq-commit" }
 rgb-pq-resolver = { path = "../rgb-pq-resolver" }
 rgb-pq-chain = { path = "../rgb-pq-chain" }
+bitcoin = { workspace = true }
 hex = { workspace = true }
 
 [features]
