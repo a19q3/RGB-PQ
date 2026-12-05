@@ -52,8 +52,8 @@ cd "$ROOT"
 log "ensuring vendored repos"
 bash "$ROOT/scripts/setup-external.sh" 2>&1 | tee -a "$LOG"
 
-# Try the live path. If anything fails, fall back to offline.
-run_live() {
+# Prepare the live node before running the tests.
+start_live() {
     # 2. build btq-core
     if [ ! -x "$BTQD" ]; then
         log "btqd not built; attempting build (may take a while)"
@@ -66,6 +66,7 @@ run_live() {
     mkdir -p "$DATADIR"
     # Node flags:
     #   -txindex=1            : index all txs so getrawtransaction/gettxoutproof work without a blockhash
+    #   -acceptnonstdtxn=1    : permit both the RGB DBC and RGB-PQ OP_RETURN outputs in the Opret case
     #   -datacarriersize=256  : allow the RGB-PQ OP_RETURN commitment (127 bytes > the 83-byte default)
     #   -fallbackfee=0.0001   : fee estimation before enough blocks exist
     "$BTQD" -regtest \
@@ -73,8 +74,8 @@ run_live() {
         -rpcport="$RPC_PORT" -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASS" \
         -rpcallowip=127.0.0.1 \
         -listen=0 -dnsseed=0 -upnp=0 -natpmp=0 \
-        -txindex=1 -datacarriersize=256 -fallbackfee=0.0001 \
-        -printtoconsole -daemonwait=true >>"$LOG" 2>&1 &
+        -txindex=1 -acceptnonstdtxn=1 -datacarriersize=256 -fallbackfee=0.0001 \
+        -printtoconsole >>"$LOG" 2>&1 &
     BTQD_PID=$!
 
     # 4. wait for RPC readiness
@@ -87,10 +88,10 @@ run_live() {
         sleep 1
     done
     [ "$ready" = 1 ] || { log "btqd RPC not ready"; return 1; }
+}
 
-    # 5. run the e2e with the node configured. The e2e harness itself creates
-    #    its own wallet ('rgbpq-live') and mines the funding blocks it needs, so
-    #    no pre-mining is done here.
+run_live() {
+    # The E2E harness creates wallets and mines the funding blocks it needs.
     log "running RGB-PQ e2e (live+offline)"
     RGBPQ_BTQ_RPC="http://127.0.0.1:$RPC_PORT" \
     RGBPQ_BTQ_USER="$RPC_USER" \
@@ -101,17 +102,15 @@ run_live() {
 
 run_offline() {
     log "running RGB-PQ e2e (deterministic offline flow; live BTQ node NOT exercised)"
-    cargo run -p rgb-pq-e2e 2>&1 | tee -a "$LOG"
+    env -u RGBPQ_BTQ_RPC cargo run -p rgb-pq-e2e 2>&1 | tee -a "$LOG"
 }
 
 if [ "${RGBPQ_SKIP_LIVE:-0}" = "1" ]; then
     log "RGBPQ_SKIP_LIVE=1; skipping live path"
-    run_live_ok=1
+    run_offline
+elif start_live; then
+    run_live
 else
-    if run_live; then run_live_ok=1; else run_live_ok=0; fi
-fi
-
-if [ "$run_live_ok" != "1" ]; then
     run_offline
 fi
 

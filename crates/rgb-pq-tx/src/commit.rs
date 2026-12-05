@@ -22,8 +22,8 @@ use rgb_pq_seal::BtqP2mrSeal;
 /// transaction decoded from `unsigned_hex`. Returns the re-encoded hex.
 ///
 /// The OP_RETURN output is appended as the **last** output and uses a 0-sat
-/// value (standard for OP_RETURN). The seal's `commitment_locator` is therefore
-/// resolved to that final vout by the resolver via `OpretFirst`-style scanning.
+/// value. Use `OpretVout` pointing to that index when the transaction already
+/// has an OP_RETURN output, for example an RGB DBC commitment.
 pub fn append_opret_commitment(
     unsigned_hex: &str,
     seal: &BtqP2mrSeal,

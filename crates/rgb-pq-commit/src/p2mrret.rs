@@ -324,7 +324,7 @@ pub fn verify_p2mr_ret_bounded(
         .into());
     }
     // 2. The commitment-leaf proof must verify against the root.
-    if !tree.commitment_proof.verify_against(tree.root) {
+    if !tree.commitment_proof.verify_against(seal.p2mr_root) {
         return Err(CommitmentError::Malformed("p2mr-ret proof invalid".into()).into());
     }
     // 3. Domain separation: the chain must be BTQ.

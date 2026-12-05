@@ -31,23 +31,21 @@ impl BtqChainBackend for BtqRpcClient {
             &[
                 serde_json::Value::String(outpoint.txid.to_string()),
                 (vout as i64).into(),
-                false.into(),
+                true.into(),
             ],
         )?;
         if res.is_null() {
-            // Distinguish "spent" from "missing": fetch the tx; if it doesn't
-            // exist, it's missing; if it exists, the output is spent.
-            let txid_s = outpoint.txid.to_string();
-            if self.get_raw_tx(&txid_s)?.is_some() {
-                // exists but gettxout null -> spent
-                return Ok(Some(BtqTxOut {
-                    outpoint: *outpoint,
-                    value: 0,
-                    script_pubkey: vec![],
-                    spent: true,
-                }));
-            }
-            return Ok(None);
+            // Recover the original script and value for a spent output.
+            let Some(funding) = self.get_raw_tx(&outpoint.txid.to_string())? else {
+                return Ok(None);
+            };
+            let funding = funding.decode()?;
+            return Ok(funding.output.get(vout as usize).map(|out| BtqTxOut {
+                outpoint: *outpoint,
+                value: out.value.to_sat(),
+                script_pubkey: out.script_pubkey.to_bytes(),
+                spent: true,
+            }));
         }
         let value = res
             .get("value")

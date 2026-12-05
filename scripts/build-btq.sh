@@ -28,10 +28,6 @@ fi
 echo "[build-btq] building btq-core (this takes a while on first run)..."
 cd "$BTQ"
 
-# The stray 104MB garbage file in the tree (src/stdOfUtC) is harmless but huge;
-# remove it to keep the tree clean.
-rm -f "$BTQ/src/stdOfUtC"
-
 if [ ! -f configure ]; then
     ./autogen.sh
 fi

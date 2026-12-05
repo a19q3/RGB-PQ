@@ -124,8 +124,8 @@ RGB validator can confirm witness transactions on BTQ.
 ## The two commitment schemes
 
 RGB requires the closing transaction to carry the LNPBP-4 multi-protocol
-commitment (the validator hard-checks for an OP_RETURN or P2TR output). RGB-PQ
-implements **two** schemes, both complete and live-verified:
+commitment (the validator checks for an OP_RETURN or P2TR output). The live
+asset transfers use RGB Opret DBC and verify one of two RGB-PQ bindings.
 
 ### Scheme 1 — Opret (Phase 1, visible)
 
@@ -134,12 +134,13 @@ visible on chain. The closing tx:
 
 ```
 vin:  [old P2MR seal]            # closed by Dilithium leaf
-vout: [recipient P2MR seal]      # new open seal
-vout: [OP_RETURN: rgbpq commit]  # RGB anchor (opret)
+vout: [recipient output]
 vout: [change]                   # optional
+vout: [OP_RETURN: RGB MPC]      # first OP_RETURN, verified by RGB consensus
+vout: [OP_RETURN: RGB-PQ]       # seal-bound payload at an explicit vout
 ```
 
-### Scheme 2 — P2MR-ret (Phase 2, the tapret-equivalent for P2MR)
+### Scheme 2 — P2MR-ret (Phase 2, old-output precommitment)
 
 P2MR has **no internal key / key tweak** (unlike Taproot), so "Tapret" cannot
 be reused literally. Instead, the RGB commitment is a **dedicated leaf** in the
@@ -153,10 +154,11 @@ P2MR script tree (both leaves at depth 1)
 p2mr_root = TapbranchHash(TapleafHash(pq_leaf), TapleafHash(commitment_leaf))
 ```
 
-No separate OP_RETURN output — the commitment is bound into the seal itself.
-More private, less chain bloat.
+The seal's root carries the precommitment without an extra transaction
+output. The live transfer uses a standard RGB Opret DBC in the closing
+transaction. [P2MR-ret placement and RGB DBC](docs/p2mr-ret-dbc.md)
 
-> **Chicken-and-egg (resolved):** the P2MR-ret leaf must be fixed *before* the
+> **Outpoint binding:** the P2MR-ret leaf must be fixed *before* the
 > P2MR output exists, so the leaf does **not** embed the outpoint — it carries
 > only `magic || tag || chain_id || mpc_commitment` (59 B). The outpoint binding
 > is implicit: the leaf lives in the very P2MR output the seal names.
@@ -165,8 +167,8 @@ More private, less chain bloat.
 |---|---|---|
 | Commitment location | OP_RETURN output | P2MR script-tree leaf |
 | Visible on chain | yes | no (hidden in root) |
-| Chain bloat | +1 output | 0 extra outputs |
-| Needs `-datacarriersize` | yes (>83 B) | no |
+| Extra outputs for the RGB-PQ binding | 1 | 0 |
+| RGB-PQ payload needs `-datacarriersize` | yes (>83 B) | no |
 | Merkle math | none | Tapleaf + Tapbranch (BIP-340 tagged, verified vs node) |
 | Live-verified | ✓ | ✓ (root matches node byte-for-byte) |
 
@@ -260,17 +262,17 @@ ordering:
 1. sendtop2mr <tree> <amount>                  → funding txid, p2mr_id
 2. generatetoaddress 1 <miner>                 → confirm funding
 3. createp2mrspend <p2mr_id> <dest> <amt> <fee>→ unsigned raw hex
-4. append_opret_commitment(hex, seal, mpc)     → +OP_RETURN output   [opret]
-   — or —
-   build_p2mr_ret_tree(chain, mpc, pq_leaf)    → root bound into seal  [p2mr-ret]
+4. embed_opret_commitment(tx, mpc)            → RGB Opret DBC
+   append_opret_commitment(hex, seal, mpc)    → RGB-PQ payload for the Opret case
 5. signp2mrtransaction <hex> <p2mr_id>         → signed (P2MR/Dilithium witness)
 6. sendrawtransaction <signed_hex>             → close txid
 7. generatetoaddress 1 <miner>                 → confirm close
 8. verify commitment on chain + inclusion proof
 ```
 
-The node requires `-datacarriersize=256` (opret payload is 127 B > the 83 B
-default) and `-fallbackfee`; both are set by `scripts/e2e-local.sh`.
+For P2MR-ret, the test builds and precommits the two-leaf tree before funding.
+The runner enables `-acceptnonstdtxn=1` and `-datacarriersize=256` for the Opret
+case with two OP_RETURN outputs and sets `-fallbackfee`.
 
 ## Verification budget & DoS defence
 
@@ -342,7 +344,7 @@ All gates are green. The workspace is `#![forbid(unsafe_code)]` everywhere.
 **Real (live-verified):**
 - RGB issuance / transition / consignment / validation (vendored `rgbcore`/`rgbstd`/`schemata`)
 - BTQ P2MR creation / spend + Dilithium script-path signing (`btq-core`)
-- RGB MPC commitment embedding (opret via `rgbcore::dbc::opret`; p2mr-ret via verified Merkle math)
+- RGB MPC commitment embedding via `rgbcore::dbc::opret` and P2MR-ret precommitment inclusion
 - Inclusion proofs (`gettxoutproof`/`verifytxoutproof`)
 - `ResolveWitness` over BTQ RPC
 - P2MR-ret Merkle math matches `btq-core` consensus byte-for-byte

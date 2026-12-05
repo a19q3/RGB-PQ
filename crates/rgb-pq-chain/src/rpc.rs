@@ -6,7 +6,7 @@
 //!   * timeout handling;
 //!   * typed errors (never panics on RPC errors);
 //!   * a bounded retry policy for transient transport errors;
-//!   * network verification (the node must report the expected chain);
+//!   * network verification by chain name and BTQ genesis block hash;
 //!   * raw transaction fetch / broadcast / block fetch / inclusion proof fetch.
 //!
 //! It never logs secrets. Errors carry the endpoint URL *without* credentials.
@@ -80,8 +80,8 @@ impl BtqRpcClient {
         self.config.wallet = wallet.map(|w| w.to_string());
     }
 
-    /// Verify the node is on the expected chain by inspecting
-    /// `getblockchaininfo`.
+    /// Verify the configured BTQ network using `getblockchaininfo` and
+    /// `getblockhash 0`.
     pub fn verify_network(&self) -> RgbPqResult<()> {
         let info = self.call("getblockchaininfo", &[])?;
         let chain = info
@@ -93,6 +93,16 @@ impl BtqRpcClient {
             return Err(ChainConfusion::WrongNetwork {
                 expected: expected.to_string(),
                 actual: chain.to_string(),
+            }
+            .into());
+        }
+        let genesis = self.call("getblockhash", &[0.into()])?;
+        let actual = genesis.as_str().unwrap_or("invalid getblockhash response");
+        let expected = crate::network::btq_genesis_hash(self.config.chain);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(ChainConfusion::WrongNetwork {
+                expected: format!("BTQ {chain} genesis {expected}"),
+                actual: actual.to_string(),
             }
             .into());
         }
@@ -256,23 +266,38 @@ impl BtqRpcClient {
         let res = self.call("getrawtransaction", &[txid.into(), true.into()]);
         match res {
             Ok(v) => {
+                let invalid = |detail| ResolveError::InvalidTx {
+                    txid: txid.to_string(),
+                    detail,
+                };
                 let hex = v
                     .get("hex")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let raw = hex::decode(&hex).unwrap_or_default();
-                let status = tx_status_from_verbose(&v);
+                    .ok_or_else(|| invalid("missing raw hex".into()))?;
+                let raw = hex::decode(hex).map_err(|err| invalid(err.to_string()))?;
+                let mut status = tx_status_from_verbose(&v);
+                if let TxStatus::Confirmed {
+                    height, block_hash, ..
+                } = &mut status
+                {
+                    // btq-core's getrawtransaction does not include block height.
+                    if *height == 0 {
+                        let header = self.call("getblockheader", &[block_hash.as_str().into()])?;
+                        *height = header
+                            .get("height")
+                            .and_then(Value::as_u64)
+                            .and_then(|height| u32::try_from(height).ok())
+                            .filter(|height| *height > 0)
+                            .ok_or_else(|| invalid("missing confirmed block height".into()))?;
+                    }
+                }
                 Ok(Some(BtqTx {
                     txid: txid.to_string(),
                     raw,
                     status,
                 }))
             }
-            Err(rgb_pq_core::RgbPqError::Resolve(ResolveError::Rpc(RpcError::RpcLevel {
-                code: -5,
-                ..
-            }))) => {
+            Err(rgb_pq_core::RgbPqError::Rpc(RpcError::RpcLevel { code: -5, .. })) => {
                 // -5 = "No such mempool or blockchain transaction"
                 Ok(None)
             }
@@ -354,6 +379,8 @@ fn tx_status_from_verbose(v: &Value) -> TxStatus {
 mod tests {
     use super::*;
     use crate::network::BtqAuth;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
 
     fn cfg() -> BtqRpcConfig {
         BtqRpcConfig {
@@ -366,6 +393,113 @@ mod tests {
             timeout_secs: Some(1),
             retries: Some(0),
             wallet: None,
+        }
+    }
+
+    fn verify_mock_network(chain: BtqChainId, name: &str, genesis: Value) -> RgbPqResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut config = cfg();
+        config.url = format!("http://{}", listener.local_addr().unwrap());
+        config.chain = chain;
+        config.auth = BtqAuth::None;
+        let mut responses = vec![(
+            "getblockchaininfo",
+            serde_json::json!([]),
+            serde_json::json!({"chain": name}),
+        )];
+        if name == crate::network::btq_chain_name(chain) {
+            responses.push(("getblockhash", serde_json::json!([0]), genesis));
+        }
+        let server = std::thread::spawn(move || {
+            for (method, params, result) in responses {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("read RPC request for {method}: {err}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = len.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0; content_length];
+                reader.read_exact(&mut buf).unwrap();
+                let req: Value = serde_json::from_slice(&buf).unwrap();
+                assert_eq!(req["method"], method);
+                assert_eq!(req["params"], params);
+                let body = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                let body = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let result = BtqRpcClient::new(config).verify_network();
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn verify_network_matches_btq_genesis_for_regtest_and_testnet() {
+        verify_mock_network(
+            BtqChainId::BitcoinQuantumRegtest,
+            "regtest",
+            "5a6c309a7e9bb2fa314e63630520ca3c598c86a91dd2c6737e160cfadfc50f38".into(),
+        )
+        .unwrap();
+        verify_mock_network(
+            BtqChainId::BitcoinQuantumTestnet,
+            "test",
+            "000000ffba1eed17608850f753ca60e74456dd3fe7af86b72aadba7d6052f7dd".into(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn verify_network_rejects_wrong_name_and_wrong_or_missing_genesis() {
+        let chain = BtqChainId::BitcoinQuantumRegtest;
+        let bitcoin_genesis =
+            bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                .block_hash()
+                .to_string();
+        for (name, genesis) in [
+            ("test", Value::Null),
+            ("regtest", bitcoin_genesis.into()),
+            ("regtest", Value::Null),
+        ] {
+            let result = verify_mock_network(chain, name, genesis);
+            assert!(
+                matches!(
+                    result,
+                    Err(rgb_pq_core::RgbPqError::Seal(
+                        rgb_pq_core::SealError::Chain(ChainConfusion::WrongNetwork { .. })
+                    ))
+                ),
+                "{result:?}"
+            );
         }
     }
 

@@ -57,6 +57,23 @@ pub struct BtqTx {
     pub status: TxStatus,
 }
 
+impl BtqTx {
+    /// Decode the raw transaction and verify its id against the backend metadata.
+    pub fn decode(&self) -> Result<bitcoin::Transaction, ResolveError> {
+        let invalid = |detail| ResolveError::InvalidTx {
+            txid: self.txid.clone(),
+            detail,
+        };
+        let tx: bitcoin::Transaction =
+            bitcoin::consensus::deserialize(&self.raw).map_err(|err| invalid(err.to_string()))?;
+        let actual = tx.compute_txid();
+        if self.txid.parse::<bitcoin::Txid>().ok() != Some(actual) {
+            return Err(invalid(format!("decoded txid is {actual}")));
+        }
+        Ok(tx)
+    }
+}
+
 /// A transaction output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BtqTxOut {

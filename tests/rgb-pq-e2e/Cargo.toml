@@ -20,6 +20,9 @@ rgb-pq-chain = { path = "../../crates/rgb-pq-chain" }
 rgb-pq-resolver = { path = "../../crates/rgb-pq-resolver" }
 rgb-pq-rgb = { path = "../../crates/rgb-pq-rgb" }
 rgb-pq-tx = { path = "../../crates/rgb-pq-tx" }
+rgb-consensus = { workspace = true }
+rgb-ops = { workspace = true }
+amplify = "4.8.1"
 bitcoin = { workspace = true }
 hex = { workspace = true }
 serde_json = { workspace = true }

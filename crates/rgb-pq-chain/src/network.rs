@@ -79,6 +79,19 @@ pub(crate) fn btq_chain_name(chain: BtqChainId) -> &'static str {
     }
 }
 
+/// Genesis block hash in RPC display order, from btq-core v0.4.0-testnet
+/// `src/kernel/chainparams.cpp`.
+pub(crate) fn btq_genesis_hash(chain: BtqChainId) -> &'static str {
+    match chain {
+        BtqChainId::BitcoinQuantumRegtest => {
+            "5a6c309a7e9bb2fa314e63630520ca3c598c86a91dd2c6737e160cfadfc50f38"
+        }
+        BtqChainId::BitcoinQuantumTestnet => {
+            "000000ffba1eed17608850f753ca60e74456dd3fe7af86b72aadba7d6052f7dd"
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

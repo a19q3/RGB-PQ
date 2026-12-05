@@ -6,29 +6,25 @@
 //! [`WitnessStatus`] / [`WitnessOrd`], exactly mirroring the reference
 //! `EsploraClient` (`rgb-ops/src/indexers/esplora_blocking.rs:37-75`).
 //!
-//! `check_chain_net` verifies the BTQ node's genesis block matches the chain
-//! hash of the (documented) RGB `ChainNet` stand-in. See
-//! [`ChainNetMapping`].
+//! `check_chain_net` checks the RGB `ChainNet` stand-in. BTQ RPC network
+//! verification is handled by `BtqRpcClient::verify_network`.
 
 use std::num::NonZeroU32;
 
-use bitcoin::Transaction as Tx;
-
-use rgbcore::validation::{ResolveWitness, WitnessResolverError, WitnessStatus};
+use rgbcore::validation::{
+    ResolveWitness, WitnessOrdProvider, WitnessResolverError, WitnessStatus,
+};
 use rgbcore::vm::{WitnessOrd, WitnessPos};
 use rgbcore::ChainNet;
 
 use rgb_pq_chain::BtqChainBackend;
-use rgb_pq_core::RgbPqResult;
 use rgb_pq_seal::BtqChainId;
 
 /// A documented mapping from BTQ chains to RGB `ChainNet` stand-ins.
 ///
 /// RGB's `ChainNet` has no BTQ variant, so we map each supported BTQ chain onto
-/// the closest Bitcoin `ChainNet` and verify the backend's genesis hash matches
-/// that stand-in's `chain_hash()`. The mapping is explicit, tested, and never
-/// silent. RGB consensus does not learn about BTQ; it only sees a consistent
-/// `ChainNet`.
+/// the closest Bitcoin `ChainNet` for RGB validation. The BTQ backend checks
+/// the actual BTQ genesis hash independently.
 pub struct ChainNetMapping;
 
 impl ChainNetMapping {
@@ -79,15 +75,23 @@ impl<'a, B: BtqChainBackend> ResolveWitness for BtqWitnessResolver<'a, B> {
         witness_id: bitcoin::Txid,
     ) -> Result<WitnessStatus, WitnessResolverError> {
         let txid_hex = witness_id.to_string();
-        let tx = match self.fetch_tx(&txid_hex).map_err(|e| self.map_err(e))? {
-            Some(t) => t,
+        let fetched = match self
+            .backend
+            .get_tx(&txid_hex)
+            .map_err(|e| self.map_err(e))?
+        {
+            Some(tx) => tx,
             None => return Ok(WitnessStatus::Unresolved),
         };
-        let status = self
-            .backend
-            .get_tx_status(&txid_hex)
-            .map_err(|e| self.map_err(e))?;
-        let ord = match status {
+        let tx = fetched.decode().map_err(|e| self.map_err(e.into()))?;
+        let actual = tx.compute_txid();
+        if actual != witness_id {
+            return Err(WitnessResolverError::IdMismatch {
+                actual,
+                expected: witness_id,
+            });
+        }
+        let ord = match fetched.status {
             rgb_pq_chain::TxStatus::Confirmed { height, time, .. } => {
                 let h = NonZeroU32::new(height).ok_or(WitnessResolverError::InvalidResolverData)?;
                 WitnessOrd::Mined(
@@ -109,31 +113,16 @@ impl<'a, B: BtqChainBackend> ResolveWitness for BtqWitnessResolver<'a, B> {
     }
 }
 
-impl<'a, B: BtqChainBackend> BtqWitnessResolver<'a, B> {
-    fn fetch_tx(&self, txid_hex: &str) -> RgbPqResult<Option<Tx>> {
-        match self.backend.get_tx(txid_hex)? {
-            Some(btq_tx) => {
-                // Decode the raw bytes into a bitcoin::Transaction.
-                match bitcoin::consensus::encode::deserialize::<Tx>(&btq_tx.raw) {
-                    Ok(tx) => {
-                        // Defence in depth: txid must match.
-                        if tx.compute_txid().to_string() == txid_hex {
-                            Ok(Some(tx))
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                    Err(_) => Ok(None),
-                }
-            }
-            None => Ok(None),
-        }
+impl<B: BtqChainBackend> WitnessOrdProvider for BtqWitnessResolver<'_, B> {
+    fn witness_ord(&self, witness_id: bitcoin::Txid) -> Result<WitnessOrd, WitnessResolverError> {
+        Ok(self.resolve_witness(witness_id)?.witness_ord())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgb_pq_core::RgbPqResult;
 
     #[test]
     fn chain_net_mapping_is_documented() {

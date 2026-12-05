@@ -117,6 +117,26 @@ impl<'a> BtqTxOps<'a> {
         Ok((addr, String::new()))
     }
 
+    /// Generate a wallet-owned Dilithium address and its P2MR PKH leaf script.
+    pub fn new_dilithium_pkh_leaf(&self) -> RgbPqResult<(String, String)> {
+        let (address, _) = self.new_dilithium_address()?;
+        let info = self
+            .client
+            .call("getaddressinfo", &[address.as_str().into()])?;
+        let script = info
+            .get("scriptPubKey")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match hex::decode(script).as_deref() {
+            Ok([0x76, 0xa9, 0x14, hash @ .., 0x88, PqSigAlgo::CHECKSIG_OPCODE])
+                if hash.len() == 20 =>
+            {
+                Ok((address, dilithium_pubkeyhash_leaf_hex(script)))
+            }
+            _ => Err(rgb_pq_core::InvalidSealCloseReason::WrongOwnershipPath.into()),
+        }
+    }
+
     /// Create and fund a P2MR output with a single Dilithium checksig leaf.
     pub fn create_fund_p2mr(
         &self,
@@ -124,7 +144,16 @@ impl<'a> BtqTxOps<'a> {
         amount_btc: f64,
         label: &str,
     ) -> RgbPqResult<P2mrOutput> {
-        let tree = single_leaf_tree(leaf_script_hex);
+        self.create_fund_p2mr_tree(single_leaf_tree(leaf_script_hex), amount_btc, label)
+    }
+
+    /// Fund a P2MR output specified by a DFS tree accepted by `sendtop2mr`.
+    pub fn create_fund_p2mr_tree(
+        &self,
+        tree: Value,
+        amount_btc: f64,
+        label: &str,
+    ) -> RgbPqResult<P2mrOutput> {
         let v = self
             .client
             .call("sendtop2mr", &[tree, amount_btc.into(), label.into()])?;
@@ -215,10 +244,16 @@ impl<'a> BtqTxOps<'a> {
             "signp2mrtransaction",
             &[unsigned_hex.into(), p2mr_id.into()],
         )?;
-        Ok(v.get("hex")
+        if v.get("complete").and_then(Value::as_bool) != Some(true) {
+            return Err(rgb_pq_core::InvalidSealCloseReason::WrongOwnershipPath.into());
+        }
+        v.get("hex")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string())
+            .filter(|hex| !hex.is_empty())
+            .map(String::from)
+            .ok_or_else(|| {
+                ResolveError::MissingTx("signp2mrtransaction: missing signed hex".into()).into()
+            })
     }
 
     /// Mine `n` blocks to `address` (regtest). Returns the new block hashes.
@@ -281,17 +316,9 @@ pub fn seal_from_p2mr(
 
 /// Compute the Tapleaf hash for a P2MR script leaf.
 ///
-/// Mirrors btq-core `ComputeTapleafHash` for leaf_version 0xc0 (192):
-/// `SHA256(0xC0 || script)`. (P2MR uses the same tapleaf hashing as Taproot.)
+/// Uses btq-core's tagged TapLeaf hash with leaf version `0xc0`.
 pub fn compute_tapleaf_hash(leaf_script: &[u8]) -> [u8; 32] {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
-    h.update([0xc0]);
-    h.update(leaf_script);
-    let out = h.finalize();
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    arr
+    rgb_pq_commit::compute_tapleaf_hash(rgb_pq_commit::P2MR_COMMITMENT_LEAF_VERSION, leaf_script)
 }
 
 /// Result of a Dilithium key rotation: the new P2MR output owned by the new
@@ -320,20 +347,7 @@ impl<'a> BtqTxOps<'a> {
         amount_btc: f64,
         label: &str,
     ) -> RgbPqResult<RotationResult> {
-        // 1. Generate a new Dilithium address.
-        let new_addr = self.new_dilithium_address()?.0;
-        // 2. Get its scriptPubKey (contains the hash160 for the PKH leaf).
-        let info = self
-            .client
-            .call("getaddressinfo", &[new_addr.clone().into()])?;
-        let spk_hex = info
-            .get("scriptPubKey")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        // 3. Build the DILITHIUM_PUBKEYHASH leaf (the wallet signs this).
-        let leaf_hex = dilithium_pubkeyhash_leaf_hex(&spk_hex);
-        // 4. Fund a new P2MR output with this leaf.
+        let (new_addr, leaf_hex) = self.new_dilithium_pkh_leaf()?;
         let new_p2mr = self.create_fund_p2mr(&leaf_hex, amount_btc, label)?;
         Ok(RotationResult {
             new_p2mr,
@@ -372,12 +386,13 @@ mod tests {
 
     #[test]
     fn tapleaf_hash_matches_btq_convention() {
-        // leaf_version 0xc0 || script
         let leaf = [0x51u8]; // OP_1 / OP_TRUE
-        let h = compute_tapleaf_hash(&leaf);
-        assert_eq!(h.len(), 32);
-        // Deterministic: same input -> same hash.
-        assert_eq!(h, compute_tapleaf_hash(&leaf));
+        let expected = bitcoin::taproot::TapLeafHash::from_script(
+            bitcoin::Script::from_bytes(&leaf),
+            bitcoin::taproot::LeafVersion::TapScript,
+        );
+        use bitcoin::hashes::Hash;
+        assert_eq!(compute_tapleaf_hash(&leaf), expected.to_byte_array());
     }
 
     #[test]

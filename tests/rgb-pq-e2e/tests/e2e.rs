@@ -8,9 +8,7 @@ fn local_e2e_flow() {
     let cfg = read_live_config();
     let (mode, steps) = match try_connect(&cfg) {
         Some(mut client) => {
-            // Live mode: run the real chain-level close (fund P2MR, insert
-            // OP_RETURN commitment, sign via node, broadcast, mine, verify on
-            // chain + inclusion proof) AND the offline guarantees.
+            // Include the Opret transfer in the live smoke test.
             let live_steps = run_live_flow(&mut client);
             let offline_steps = run_offline_flow();
             ("live", live_steps + offline_steps)
@@ -28,9 +26,8 @@ fn local_e2e_flow() {
     print_summary(mode, steps);
 }
 
-/// Dedicated live-path test. Skips cleanly when no node is reachable. When a
-/// node is present (e.g. via scripts/e2e-local.sh) it asserts the full close
-/// ordering produces a chain-confirmed commitment.
+/// Live Dilithium2 RGB transfer with an Opret close. Runs when a BTQ node
+/// is configured, for example via scripts/e2e-local.sh.
 #[test]
 fn live_close_with_opret_commitment() {
     let cfg = read_live_config();
@@ -43,7 +40,7 @@ fn live_close_with_opret_commitment() {
     println!("[e2e-live] full live close verified ({steps} steps)");
 }
 
-/// Dedicated **P2MR-ret** live test. Skips cleanly when no node is reachable.
+/// Live Dilithium2 RGB transfer and P2MR-ret inclusion verification.
 #[test]
 fn live_p2mr_ret_commitment() {
     let cfg = read_live_config();

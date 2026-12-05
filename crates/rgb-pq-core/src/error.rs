@@ -201,6 +201,14 @@ pub enum ResolveError {
     /// The transaction is missing from the backend.
     #[error("missing transaction {0}")]
     MissingTx(String),
+    /// The backend returned malformed or mismatched transaction data.
+    #[error("invalid transaction {txid}: {detail}")]
+    InvalidTx {
+        /// The expected transaction id.
+        txid: String,
+        /// Why the transaction data was rejected.
+        detail: String,
+    },
     /// The output is missing / does not exist.
     #[error("missing output {0}")]
     MissingOutput(String),

@@ -1274,9 +1274,12 @@ dependencies = [
 name = "rgb-pq-e2e"
 version = "0.1.0"
 dependencies = [
+ "amplify",
  "bitcoin",
  "hex",
  "log",
+ "rgb-consensus",
+ "rgb-ops",
  "rgb-pq-chain",
  "rgb-pq-commit",
  "rgb-pq-core",
@@ -1350,7 +1353,6 @@ dependencies = [
  "rgb-pq-seal",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
 ]
 

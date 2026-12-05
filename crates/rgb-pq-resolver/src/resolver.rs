@@ -1,26 +1,21 @@
 //! P2MR seal resolver (Component 6).
 //!
-//! Given a [`BtqP2mrSeal`] and a chain backend, resolve the seal's
-//! [`SealState`], verifying every invariant the brief requires:
-//!   * the outpoint exists;
-//!   * the outpoint is a BTQ P2MR output;
-//!   * the P2MR root matches;
-//!   * the script leaf hash matches;
-//!   * the ownership algorithm is a supported PQ algorithm;
-//!   * the closing transaction spends the watched outpoint;
-//!   * the closing transaction satisfies the expected P2MR/Dilithium
-//!     ownership path (script-path spend);
-//!   * the RGB transition commitment is present and bound to the correct
-//!     transition / seal / chain;
-//!   * confirmation / finality policy is satisfied.
+//! The resolver checks the seal's outpoint and P2MR root, verifies that the
+//! closing transaction spends the outpoint and checks the commitment and
+//! confirmation policy. For P2MR-ret it also checks the seal's PQ leaf hash
+//! and the expected MPC. The BTQ node enforces script execution and signatures.
 
 use rgb_pq_chain::{BtqChainBackend, BtqInclusionProof, BtqTx, BtqTxOut, TxStatus};
-use rgb_pq_commit::{compute_tapleaf_hash, RgbPqCommitment, P2MR_COMMITMENT_LEAF_VERSION};
+use rgb_pq_commit::p2mrret::verify_p2mr_ret_bounded;
+use rgb_pq_commit::{
+    compute_tapleaf_hash, MpcCommitment, RgbPqCommitment, COMMITMENT_MAGIC,
+    P2MR_COMMITMENT_LEAF_VERSION,
+};
 use rgb_pq_core::{
     BudgetGuard, ChainConfusion, CommitmentError, InvalidSealCloseReason, OwnerAlgoError,
-    ResolveError, RgbPqResult, SealError, UnknownSealStateReason, VerifyLimits,
+    ResolveError, RgbPqError, RgbPqResult, SealError, UnknownSealStateReason, VerifyLimits,
 };
-use rgb_pq_seal::{BtqP2mrSeal, PqSigAlgo};
+use rgb_pq_seal::{BtqOutpoint, BtqP2mrSeal, PqSigAlgo};
 
 /// The resolved state of a seal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,20 +64,14 @@ pub enum SealState {
 pub struct SealResolver<'a, B: BtqChainBackend> {
     backend: &'a B,
     limits: VerifyLimits,
-    /// Expected PQ spend leaf script, used to verify p2mr-ret commitment leaves.
-    /// When `None` and a p2mr-ret seal is resolved, the resolver cannot verify
-    /// the commitment leaf binding and returns `ClosedInvalid(Missing)`.
     pq_leaf_script: Option<Vec<u8>>,
+    expected_mpc: Option<MpcCommitment>,
 }
 
 impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
     /// Construct a resolver over a backend with default DoS limits.
     pub fn new(backend: &'a B) -> Self {
-        Self {
-            backend,
-            limits: VerifyLimits::DEFAULT,
-            pq_leaf_script: None,
-        }
+        Self::with_limits(backend, VerifyLimits::DEFAULT)
     }
 
     /// Construct a resolver with an explicit [`VerifyLimits`] policy.
@@ -91,14 +80,22 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
             backend,
             limits,
             pq_leaf_script: None,
+            expected_mpc: None,
         }
     }
 
-    /// Set the expected PQ spend leaf script, enabling p2mr-ret commitment
-    /// verification. The resolver recomputes the P2MR-ret tree root from this
-    /// leaf + the RGB commitment and checks it against the seal's `p2mr_root`.
+    /// Set the expected PQ spend leaf script for P2MR-ret verification.
+    /// The resolver uses this script and [`Self::with_expected_mpc`] to
+    /// reconstruct the two-leaf tree and check it against the seal's root.
     pub fn with_pq_leaf(mut self, pq_leaf_script: Vec<u8>) -> Self {
         self.pq_leaf_script = Some(pq_leaf_script);
+        self
+    }
+
+    /// Set the expected MPC commitment derived from the RGB transition proof.
+    /// This is required for P2MR-ret and also checks the MPC in an opret payload.
+    pub fn with_expected_mpc(mut self, mpc: MpcCommitment) -> Self {
+        self.expected_mpc = Some(mpc);
         self
     }
 
@@ -108,8 +105,38 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
     /// DoS-limit breach the resolver **fails closed** → `SealState::Unknown`,
     /// never `ClosedValid`.
     pub fn resolve(&self, seal: &BtqP2mrSeal) -> RgbPqResult<SealState> {
-        let _guard = BudgetGuard::start(self.limits.max_resolver_time_ms);
-        match self.resolve_inner(seal) {
+        self.resolve_with(seal, |outpoint| self.backend.get_spending_tx(outpoint))
+    }
+
+    /// Resolve a close using a known witness txid, such as one from a
+    /// consignment. The backend must still report the outpoint spent and the
+    /// fetched transaction must consume it.
+    pub fn resolve_with_spending_txid(
+        &self,
+        seal: &BtqP2mrSeal,
+        txid: bitcoin::Txid,
+    ) -> RgbPqResult<SealState> {
+        self.resolve_with(seal, |_| {
+            let fetched = self.backend.get_tx(&txid.to_string())?;
+            if let Some(tx) = &fetched {
+                if tx.txid.parse::<bitcoin::Txid>().ok() != Some(txid) {
+                    return Err(ResolveError::InvalidTx {
+                        txid: txid.to_string(),
+                        detail: format!("backend returned txid {}", tx.txid),
+                    }
+                    .into());
+                }
+            }
+            Ok(fetched)
+        })
+    }
+
+    fn resolve_with(
+        &self,
+        seal: &BtqP2mrSeal,
+        find_spend: impl FnOnce(&BtqOutpoint) -> RgbPqResult<Option<BtqTx>>,
+    ) -> RgbPqResult<SealState> {
+        match self.resolve_inner(seal, find_spend) {
             Ok(state) => Ok(state),
             Err(e) if is_dos(&e) => Ok(SealState::Unknown {
                 reason: UnknownSealStateReason::Resolve(ResolveError::MissingTx(format!(
@@ -120,7 +147,11 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
         }
     }
 
-    fn resolve_inner(&self, seal: &BtqP2mrSeal) -> RgbPqResult<SealState> {
+    fn resolve_inner(
+        &self,
+        seal: &BtqP2mrSeal,
+        find_spend: impl FnOnce(&BtqOutpoint) -> RgbPqResult<Option<BtqTx>>,
+    ) -> RgbPqResult<SealState> {
         // 0. chain must match the backend
         if self.backend.network_id() != seal.chain_id {
             return Ok(SealState::Unknown {
@@ -134,13 +165,6 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
         }
 
         // 1. the outpoint must exist and be a P2MR output
-        let outpoint = seal.outpoint.to_bitcoin();
-        let Some(outpoint) = outpoint else {
-            return Ok(SealState::Unknown {
-                reason: UnknownSealStateReason::OutpointMissing,
-            });
-        };
-        let txid_hex = seal.outpoint.txid.to_string();
         let out = match self.backend.get_output(&seal.outpoint)? {
             Some(o) => o,
             None => {
@@ -150,7 +174,7 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
             }
         };
 
-        // 2. verify the output is P2MR with the right root + leaf + algo
+        // 2. Verify the output is P2MR with the seal's root.
         if let Err(e) = verify_p2mr_output(&out, seal) {
             return Ok(SealState::Unknown {
                 reason: UnknownSealStateReason::Resolve(ResolveError::from(e)),
@@ -162,46 +186,41 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
             return Ok(SealState::OpenUnspent);
         }
 
-        // 4. find the spending tx (via indexer-augmented backend; the raw RPC
-        //    backend returns UnsupportedFeature here, in which case we report
-        //    Unknown rather than guess).
-        let spending_tx = match self.backend.get_spending_tx(&seal.outpoint)? {
+        // 4. Find the spending transaction by outpoint or known witness id.
+        let spending_tx = match find_spend(&seal.outpoint)? {
             Some(tx) => tx,
             None => {
                 return Ok(SealState::Unknown {
-                    reason: UnknownSealStateReason::Resolve(ResolveError::MissingTx(txid_hex)),
+                    reason: UnknownSealStateReason::Resolve(ResolveError::MissingTx(
+                        seal.outpoint.txid.to_string(),
+                    )),
                 });
             }
         };
 
-        self.resolve_close(seal, &spending_tx, &outpoint.vout)
+        self.resolve_close(seal, &spending_tx)
     }
 
     /// Resolve the close given the spending tx.
-    fn resolve_close(
-        &self,
-        seal: &BtqP2mrSeal,
-        spending_tx: &BtqTx,
-        _seal_vout: &u32,
-    ) -> RgbPqResult<SealState> {
+    fn resolve_close(&self, seal: &BtqP2mrSeal, spending_tx: &BtqTx) -> RgbPqResult<SealState> {
         let spending_txid = spending_tx.txid.clone();
+        let invalid = |reason| SealState::ClosedInvalid {
+            spending_txid: spending_txid.clone(),
+            reason,
+        };
+        let guard = BudgetGuard::start(self.limits.max_resolver_time_ms);
+        let tx = match spending_tx.decode() {
+            Ok(tx) => tx,
+            Err(err) => return Ok(invalid(err.into())),
+        };
 
-        // 5. ownership path: the spending tx must spend the seal outpoint via
-        //    the P2MR script path. We verify the input reference matches the
-        //    seal outpoint. (Full Dilithium-witness verification happens in the
-        //    BTQ node's consensus; here we assert structural spend + that the
-        //    owner algo is PQ, which is enforced by the seal type itself.)
-        if !spends_outpoint(spending_tx, seal) {
-            return Ok(SealState::ClosedInvalid {
-                spending_txid: spending_txid.clone(),
-                reason: InvalidSealCloseReason::NotSpentByTx,
-            });
+        // 5. Check the previous output reference. The BTQ node validates the
+        // signatures and enforces the P2MR script path.
+        if !spends_outpoint_inputs(seal, tx.input.iter().map(|input| input.previous_output)) {
+            return Ok(invalid(InvalidSealCloseReason::NotSpentByTx));
         }
         if !is_pq_owner_algo(seal.owner_algo) {
-            return Ok(SealState::ClosedInvalid {
-                spending_txid: spending_txid.clone(),
-                reason: InvalidSealCloseReason::WrongOwnershipPath,
-            });
+            return Ok(invalid(InvalidSealCloseReason::WrongOwnershipPath));
         }
 
         // 6. commitment present + bound (wrong-seal/wrong-chain/duplicate).
@@ -211,47 +230,26 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
         //   * p2mr-ret → verify the commitment leaf is bound to the P2MR root
         //               (needs the expected PQ leaf script)
         let commitment_scan = if seal.commitment_locator.is_p2mr_ret() {
-            self.scan_p2mr_ret_commitment(seal)?
+            self.scan_p2mr_ret_commitment(seal)
         } else {
-            scan_commitment(spending_tx, seal)?
+            scan_commitment(&tx, seal, &self.limits, self.expected_mpc)
         };
-        match commitment_scan {
-            CommitmentScan::Found => {}
-            CommitmentScan::Missing => {
-                return Ok(SealState::ClosedInvalid {
-                    spending_txid: spending_txid.clone(),
-                    reason: InvalidSealCloseReason::Commitment(CommitmentError::Missing(
-                        spending_txid.clone(),
-                    )),
-                });
+        let error = match commitment_scan {
+            Ok(CommitmentScan::Found) => None,
+            Ok(CommitmentScan::Missing) => Some(CommitmentError::Missing(spending_txid.clone())),
+            Ok(CommitmentScan::Duplicate) => {
+                Some(CommitmentError::Duplicate(spending_txid.clone()))
             }
-            CommitmentScan::Duplicate => {
-                return Ok(SealState::ClosedInvalid {
-                    spending_txid: spending_txid.clone(),
-                    reason: InvalidSealCloseReason::Commitment(CommitmentError::Duplicate(
-                        spending_txid.clone(),
-                    )),
-                });
-            }
-            CommitmentScan::Malformed(d) => {
-                return Ok(SealState::ClosedInvalid {
-                    spending_txid: spending_txid.clone(),
-                    reason: InvalidSealCloseReason::Commitment(CommitmentError::Malformed(d)),
-                });
-            }
-            CommitmentScan::WrongChain => {
-                return Ok(SealState::ClosedInvalid {
-                    spending_txid: spending_txid.clone(),
-                    reason: InvalidSealCloseReason::Commitment(CommitmentError::WrongChain),
-                });
-            }
-            CommitmentScan::WrongSeal => {
-                return Ok(SealState::ClosedInvalid {
-                    spending_txid: spending_txid.clone(),
-                    reason: InvalidSealCloseReason::Commitment(CommitmentError::WrongSeal),
-                });
-            }
+            Ok(CommitmentScan::Malformed(detail)) => Some(CommitmentError::Malformed(detail)),
+            Ok(CommitmentScan::WrongChain) => Some(CommitmentError::WrongChain),
+            Ok(CommitmentScan::WrongSeal) => Some(CommitmentError::WrongSeal),
+            Err(RgbPqError::Commitment(err)) => Some(err),
+            Err(err) => return Err(err),
+        };
+        if let Some(err) = error {
+            return Ok(invalid(err.into()));
         }
+        guard.check()?;
 
         // 7. confirmation / finality policy.
         let required = seal.confirmation_policy.required_depth();
@@ -274,7 +272,14 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
 
         // 8. inclusion proof.
         let inclusion = match self.backend.prove_tx_inclusion(&spending_txid) {
-            Ok(p) => p,
+            Ok(p) if p.txid == spending_txid => p,
+            Ok(_) => {
+                return Ok(SealState::Unknown {
+                    reason: UnknownSealStateReason::Resolve(ResolveError::MissingInclusionProof(
+                        format!("proof does not cover {spending_txid}"),
+                    )),
+                })
+            }
             Err(e) => {
                 return Ok(SealState::Unknown {
                     reason: UnknownSealStateReason::Resolve(
@@ -294,47 +299,32 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
         })
     }
 
-    /// For a p2mr-ret seal, verify the commitment leaf is bound to the P2MR
-    /// root. The resolver checks that:
-    ///   1. a PQ leaf script is configured (needed to recompute the tree);
-    ///   2. the seal's `p2mr_root` was already verified against the on-chain
-    ///      output in step 2 (`verify_p2mr_output`);
-    ///   3. the p2mr-ret tree can be reconstructed (root is well-formed).
-    ///
-    /// The actual MPC value binding is checked by the RGB validator via the
-    /// consignment; the resolver confirms the commitment scheme is structurally
-    /// sound (the root commits to a tree containing the PQ leaf).
-    fn scan_p2mr_ret_commitment(&self, _seal: &BtqP2mrSeal) -> RgbPqResult<CommitmentScan> {
+    /// Reconstruct the P2MR-ret root and verify inclusion of the expected MPC
+    /// in the output whose root was checked by `verify_p2mr_output`.
+    fn scan_p2mr_ret_commitment(&self, seal: &BtqP2mrSeal) -> RgbPqResult<CommitmentScan> {
         let Some(pq_leaf) = &self.pq_leaf_script else {
-            // Without the expected PQ leaf, we cannot reconstruct the tree, so
-            // we cannot confirm the commitment leaf is bound. Fail closed.
             return Ok(CommitmentScan::Malformed(
                 "p2mr-ret: no PQ leaf configured on resolver".into(),
             ));
         };
-        // The seal's p2mr_root was already verified against the on-chain output
-        // in step 2. Here we confirm the root is a valid P2MR-ret root by
-        // checking that the PQ leaf produces a valid (non-zero) tapleaf hash,
-        // confirming the tree shape is reconstructable. Full MPC binding is the
-        // RGB validator's job via the consignment.
-        let pq_hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, pq_leaf);
-        if pq_hash == [0u8; 32] {
-            return Ok(CommitmentScan::Malformed(
-                "p2mr-ret: invalid PQ leaf hash".into(),
-            ));
+        let Some(mpc) = self.expected_mpc else {
+            return Ok(CommitmentScan::Missing);
+        };
+        self.limits.check_leaf_size(pq_leaf.len())?;
+        if compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, pq_leaf) != seal.script_leaf_hash {
+            return Ok(CommitmentScan::WrongSeal);
         }
-        // Structural success: the P2MR output root was verified in step 2, and
-        // the commitment scheme is p2mr-ret.
+        verify_p2mr_ret_bounded(seal, mpc, pq_leaf, &self.limits)?;
         Ok(CommitmentScan::Found)
     }
 }
 
 /// Whether an error originated from a DoS-limit breach (so the resolver fails
 /// closed rather than propagating).
-fn is_dos(e: &rgb_pq_core::RgbPqError) -> bool {
+fn is_dos(e: &RgbPqError) -> bool {
     matches!(
         e,
-        rgb_pq_core::RgbPqError::Invariant(msg) if msg.starts_with("DoS limit")
+        RgbPqError::Invariant(msg) if msg.starts_with("DoS limit")
     )
 }
 
@@ -359,24 +349,25 @@ pub enum CommitmentScan {
     WrongSeal,
 }
 
-fn scan_commitment(tx: &BtqTx, seal: &BtqP2mrSeal) -> RgbPqResult<CommitmentScan> {
-    // The BtqTx carries raw bytes; outputs are not parsed here without a bitcoin
-    // decoder. For the resolver we accept a pre-parsed set of (vout, spk) from
-    // the tx via a small helper. Since BtqTx stores raw bytes, we use the
-    // backend-supplied outputs when available; otherwise we treat the scan as
-    // Missing. To keep the resolver decoupled from a full bitcoin decoder, we
-    // expose a separate function `verify_commitment_in_outputs` for callers
-    // that have decoded outputs.
-    let _ = (tx, seal);
-    Ok(CommitmentScan::Missing)
+fn scan_commitment(
+    tx: &bitcoin::Transaction,
+    seal: &BtqP2mrSeal,
+    limits: &VerifyLimits,
+    expected_mpc: Option<MpcCommitment>,
+) -> RgbPqResult<CommitmentScan> {
+    scan_opret_outputs(
+        seal,
+        tx.output
+            .iter()
+            .enumerate()
+            .map(|(vout, out)| (vout as u32, out.script_pubkey.as_bytes())),
+        limits,
+        expected_mpc,
+    )
 }
 
-/// Verify the RGB-PQ commitment against a set of decoded (vout, scriptPubKey)
-/// outputs. This is the function the e2e and resolver call when they have the
-/// decoded outputs of the spending transaction.
-/// Scan decoded tx outputs for the RGB-PQ commitment bound to `seal`, enforcing
-/// the default [`VerifyLimits`] scan window and per-output size bounds. Fails
-/// closed (returns `Err(DoSError)`) if a malicious tx exceeds the limits.
+/// Scan decoded (vout, scriptPubKey) pairs for the RGB-PQ commitment bound to
+/// the seal. Returns an error if scanning exceeds the default [`VerifyLimits`].
 pub fn verify_commitment_in_outputs<'a, I>(
     seal: &BtqP2mrSeal,
     outputs: I,
@@ -396,47 +387,92 @@ pub fn verify_commitment_in_outputs_bounded<'a, I>(
 where
     I: IntoIterator<Item = (u32, &'a [u8])>,
 {
+    scan_opret_outputs(seal, outputs, limits, None)
+}
+
+fn scan_opret_outputs<'a>(
+    seal: &BtqP2mrSeal,
+    outputs: impl IntoIterator<Item = (u32, &'a [u8])>,
+    limits: &VerifyLimits,
+    expected_mpc: Option<MpcCommitment>,
+) -> RgbPqResult<CommitmentScan> {
     let guard = BudgetGuard::start(limits.max_resolver_time_ms);
-    let mut hits: Vec<(u32, RgbPqCommitment)> = Vec::new();
-    let mut scanned = 0usize;
-    for (vout, spk) in outputs {
-        scanned += 1;
-        limits.check_scan_window(scanned)?;
+    let mut first_opret: Option<u32> = None;
+    let mut hit = None;
+    for (index, (vout, spk)) in outputs.into_iter().enumerate() {
+        limits.check_scan_window(index + 1)?;
         limits.check_leaf_size(spk.len())?;
         guard.check()?;
-        if let Some(payload) = rgb_pq_commit::strip_op_return(spk) {
-            if let Ok(c) = RgbPqCommitment::decode(payload) {
-                hits.push((vout, c));
-            }
+        if spk.first() != Some(&0x6a) {
+            continue;
+        }
+        first_opret = Some(first_opret.map_or(vout, |first| first.min(vout)));
+
+        // Identify a tagged push even if its length field or trailing bytes
+        // make the output malformed. Ordinary OP_RETURNs are unrelated.
+        let data_start = match spk.get(1) {
+            Some(0x00..=0x4b) => 2,
+            Some(0x4c) => 3,
+            Some(0x4d) => 4,
+            Some(0x4e) => 6,
+            _ => continue,
+        };
+        if !spk
+            .get(data_start..)
+            .is_some_and(|data| data.starts_with(COMMITMENT_MAGIC))
+        {
+            continue;
+        }
+        let Some(payload) = rgb_pq_commit::strip_op_return(spk) else {
+            return Ok(CommitmentScan::Malformed(format!(
+                "invalid RGB-PQ push at vout {vout}"
+            )));
+        };
+        let commitment = match RgbPqCommitment::decode(payload) {
+            Ok(commitment) => commitment,
+            Err(err) => return Ok(CommitmentScan::Malformed(err.to_string())),
+        };
+        if hit.replace((vout, commitment)).is_some() {
+            return Ok(CommitmentScan::Duplicate);
         }
     }
-    if hits.is_empty() {
+    let Some((vout, c)) = hit else {
         return Ok(CommitmentScan::Missing);
+    };
+    let expected_vout = seal.commitment_locator.resolve_vout(first_opret.as_slice());
+    if expected_vout != Some(vout) {
+        return Ok(CommitmentScan::Malformed(format!(
+            "RGB-PQ commitment at vout {vout} does not match the seal locator"
+        )));
     }
-    if hits.len() > 1 {
-        return Ok(CommitmentScan::Duplicate);
-    }
-    let (_, c) = hits.remove(0);
     if c.chain != seal.chain_id {
         return Ok(CommitmentScan::WrongChain);
     }
     if c.seal_txid != *seal.outpoint.txid.as_bytes() || c.seal_vout != seal.outpoint.vout {
         return Ok(CommitmentScan::WrongSeal);
     }
+    if let Some(expected) = expected_mpc {
+        if c.mpc != expected {
+            return Err(CommitmentError::TransitionMismatch {
+                expected: hex::encode(expected),
+                actual: hex::encode(c.mpc),
+            }
+            .into());
+        }
+    }
     Ok(CommitmentScan::Found)
 }
 
-/// Verify an output is a BTQ P2MR output whose root/leaf/algo match the seal.
+/// Verify the output's outpoint and P2MR witness program against the seal.
 pub fn verify_p2mr_output(out: &BtqTxOut, seal: &BtqP2mrSeal) -> Result<(), SealError> {
+    if out.outpoint != seal.outpoint {
+        return Err(rgb_pq_core::MalformedSealError::BadP2mrOutput(
+            "output does not match the seal outpoint".into(),
+        )
+        .into());
+    }
     let spk = out.script_pubkey.as_slice();
-    // P2MR scriptPubKey: OP_2 (0x51... actually 0x02? no) PUSH32 <32 bytes>.
-    // btq-core emits `OP_2 << root` => bytes: 0x51 is OP_2? OP_2 = 0x52. Wait:
-    // OP_1 = 0x51, OP_2 = 0x52. But witness version push uses small ints.
-    // btq: `CScript() << OP_2 << std::vector<unsigned char>(...)` produces
-    // `OP_2 PUSH32 <root>` = `[0x52, 0x20, <32 bytes>]` (35 bytes)? Let's
-    // match the canonical P2MR form: first byte is the witness version opcode
-    // for v2. In Bitcoin, witness vN for N in 0..=16 is encoded as OP_n.
-    // OP_2 == 0x52. PUSH32 == 0x20. So spk = [0x52, 0x20, root...].
+    // A SegWit v2 P2MR scriptPubKey is OP_2 PUSH32 <root>.
     if spk.len() != 34 {
         return Err(SealError::Malformed(
             rgb_pq_core::MalformedSealError::BadP2mrOutput(format!(
@@ -472,26 +508,37 @@ pub fn is_pq_owner_algo(algo: PqSigAlgo) -> bool {
     matches!(algo, PqSigAlgo::Dilithium2 | PqSigAlgo::Dilithium5)
 }
 
-/// Whether `spending_tx` spends `seal`'s outpoint. With raw bytes we cannot
-/// inspect inputs without a decoder; the e2e passes decoded inputs via
-/// [`spends_outpoint_decoded`]. This returns false conservatively.
-pub fn spends_outpoint(_spending_tx: &BtqTx, _seal: &BtqP2mrSeal) -> bool {
-    // Conservative: the resolver cannot parse raw tx bytes here. The
-    // determination is delegated to the caller via `spends_outpoint_decoded`.
-    true
+/// Whether the transaction decodes, matches its txid and spends the seal's
+/// exact outpoint once.
+pub fn spends_outpoint(spending_tx: &BtqTx, seal: &BtqP2mrSeal) -> bool {
+    spending_tx.decode().is_ok_and(|tx| {
+        spends_outpoint_inputs(seal, tx.input.iter().map(|input| input.previous_output))
+    })
 }
 
-/// Verify that a set of decoded inputs includes the seal's outpoint.
+/// Verify that the seal's outpoint occurs exactly once in the decoded inputs.
 pub fn spends_outpoint_decoded(seal: &BtqP2mrSeal, inputs: &[bitcoin::OutPoint]) -> bool {
-    let Some(target) = seal.outpoint.to_bitcoin() else {
-        return false;
-    };
-    inputs.contains(&target)
+    spends_outpoint_inputs(seal, inputs.iter().copied())
+}
+
+fn spends_outpoint_inputs(
+    seal: &BtqP2mrSeal,
+    inputs: impl Iterator<Item = bitcoin::OutPoint>,
+) -> bool {
+    seal.outpoint.to_bitcoin().is_some_and(|target| {
+        !target.is_null()
+            && inputs
+                .filter(|outpoint| *outpoint == target)
+                .take(2)
+                .count()
+                == 1
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::{consensus::serialize, OutPoint, Transaction, TxIn, TxOut, Txid};
     use rgb_pq_chain::{BtqChainBackend, ChainTip};
     use rgb_pq_seal::{
         BtqChainId, BtqOutpoint, BtqTxid, CommitmentLocator, ConfirmationPolicy, PqSigAlgo,
@@ -542,9 +589,9 @@ mod tests {
         fn get_spending_tx(&self, _o: &BtqOutpoint) -> RgbPqResult<Option<BtqTx>> {
             Ok(self.spend.clone())
         }
-        fn prove_tx_inclusion(&self, _txid: &str) -> RgbPqResult<BtqInclusionProof> {
+        fn prove_tx_inclusion(&self, txid: &str) -> RgbPqResult<BtqInclusionProof> {
             Ok(BtqInclusionProof {
-                txid: "01".into(),
+                txid: txid.into(),
                 block_hash: "ab".into(),
                 proof_hex: "00".into(),
             })
@@ -562,6 +609,103 @@ mod tests {
             value: 1000,
             script_pubkey: spk,
             spent,
+        }
+    }
+
+    fn spending_tx(inputs: impl IntoIterator<Item = OutPoint>, outputs: Vec<Vec<u8>>) -> BtqTx {
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: inputs
+                .into_iter()
+                .map(|previous_output| TxIn {
+                    previous_output,
+                    ..TxIn::default()
+                })
+                .collect(),
+            output: outputs
+                .into_iter()
+                .map(|script| TxOut {
+                    value: bitcoin::Amount::ZERO,
+                    script_pubkey: script.into(),
+                })
+                .collect(),
+        };
+        BtqTx {
+            txid: tx.compute_txid().to_string(),
+            raw: serialize(&tx),
+            status: TxStatus::Confirmed {
+                height: 100,
+                block_hash: "ab".into(),
+                confirmations: 1,
+                time: 0,
+            },
+        }
+    }
+
+    fn spent_backend(seal: &BtqP2mrSeal, spend: BtqTx) -> FakeBackend {
+        FakeBackend {
+            chain: seal.chain_id,
+            out: Some(p2mr_output(seal, true)),
+            spend: Some(spend),
+        }
+    }
+
+    fn assert_invalid(state: SealState, expected: InvalidSealCloseReason) {
+        let SealState::ClosedInvalid { reason, .. } = state else {
+            panic!("expected invalid close, got {state:?}");
+        };
+        assert_eq!(reason, expected);
+    }
+
+    #[test]
+    fn resolver_rejects_wrong_or_duplicate_spending_input() {
+        let mut seal = seal();
+        seal.outpoint = BtqOutpoint::new(
+            "14295d5bb1a191cdb6286dc0944df938421e3dfcbf0811353ccac4100c2068c5"
+                .parse()
+                .unwrap(),
+            7,
+        );
+        let target = seal.outpoint.to_bitcoin().unwrap();
+        let wrong_txid = OutPoint::new("11".repeat(32).parse::<Txid>().unwrap(), target.vout);
+        let wrong_vout = OutPoint::new(target.txid, target.vout + 1);
+        let commitment = build_opret(&RgbPqCommitment::new(&seal, [0xa5; 32]).encode());
+        let valid = spending_tx([wrong_txid, target], vec![commitment.clone()]);
+        assert!(spends_outpoint(&valid, &seal));
+        for inputs in [
+            vec![wrong_txid],
+            vec![wrong_vout],
+            vec![target, target],
+            vec![OutPoint::null()],
+        ] {
+            let candidate = spending_tx(inputs, vec![commitment.clone()]);
+            assert!(!spends_outpoint(&candidate, &seal));
+            let backend = spent_backend(&seal, candidate);
+            assert_invalid(
+                SealResolver::new(&backend).resolve(&seal).unwrap(),
+                InvalidSealCloseReason::NotSpentByTx,
+            );
+        }
+    }
+
+    #[test]
+    fn resolver_rejects_malformed_or_mislabeled_transaction() {
+        let seal = seal();
+        let mut trailing = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![vec![0x51]]);
+        let mut mislabeled = trailing.clone();
+        trailing.raw.push(0);
+        mislabeled.txid = "00".repeat(32);
+        for candidate in [trailing, mislabeled] {
+            assert!(!spends_outpoint(&candidate, &seal));
+            let backend = spent_backend(&seal, candidate);
+            assert!(matches!(
+                SealResolver::new(&backend).resolve(&seal).unwrap(),
+                SealState::ClosedInvalid {
+                    reason: InvalidSealCloseReason::Resolve(ResolveError::InvalidTx { .. }),
+                    ..
+                }
+            ));
         }
     }
 
@@ -690,6 +834,122 @@ mod tests {
         assert!(matches!(scan, CommitmentScan::Duplicate));
     }
 
+    #[test]
+    fn resolver_validates_opret_from_transaction_outputs() {
+        let seal = seal();
+        let mpc = [0xa5; 32];
+        let spk = build_opret(&RgbPqCommitment::new(&seal, mpc).encode());
+        let candidate = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![vec![0x51], spk]);
+        let txid = candidate.txid.clone();
+        let backend = spent_backend(&seal, candidate);
+        let resolver = SealResolver::new(&backend).with_expected_mpc(mpc);
+        assert!(matches!(
+            resolver.resolve(&seal).unwrap(),
+            SealState::ClosedValid { .. }
+        ));
+        assert!(matches!(
+            resolver
+                .resolve_with_spending_txid(&seal, txid.parse().unwrap())
+                .unwrap(),
+            SealState::ClosedValid { .. }
+        ));
+        assert!(resolver
+            .resolve_with_spending_txid(&seal, "00".repeat(32).parse().unwrap())
+            .is_err());
+        let wrong_mpc = SealResolver::new(&backend).with_expected_mpc([0x5a; 32]);
+        assert!(matches!(
+            wrong_mpc.resolve(&seal).unwrap(),
+            SealState::ClosedInvalid {
+                reason: InvalidSealCloseReason::Commitment(
+                    CommitmentError::TransitionMismatch { .. }
+                ),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn resolver_rejects_invalid_opret_commitments() {
+        let seal = seal();
+        let mut payload = RgbPqCommitment::new(&seal, [0xa5; 32]);
+        let valid = build_opret(&payload.encode());
+        let mut wrong_digest = valid.clone();
+        *wrong_digest.last_mut().unwrap() ^= 1;
+        let mut trailing_opcode = valid.clone();
+        trailing_opcode.push(0x51);
+        payload.chain = BtqChainId::BitcoinQuantumTestnet;
+        let wrong_chain = build_opret(&payload.encode());
+        payload.chain = seal.chain_id;
+        payload.seal_vout += 1;
+        let wrong_seal = build_opret(&payload.encode());
+        for (outputs, expected) in [
+            (vec![vec![0x51]], "missing"),
+            (vec![valid.clone(), valid.clone()], "duplicate"),
+            (vec![wrong_digest], "malformed"),
+            (vec![valid, trailing_opcode], "malformed"),
+            (vec![wrong_chain], "chain"),
+            (vec![wrong_seal], "seal"),
+        ] {
+            let backend = spent_backend(
+                &seal,
+                spending_tx([seal.outpoint.to_bitcoin().unwrap()], outputs),
+            );
+            let state = SealResolver::new(&backend).resolve(&seal).unwrap();
+            let SealState::ClosedInvalid {
+                reason: InvalidSealCloseReason::Commitment(error),
+                ..
+            } = state
+            else {
+                panic!("expected an invalid commitment for {expected}, got {state:?}");
+            };
+            assert!(
+                matches!(
+                    (expected, &error),
+                    ("missing", CommitmentError::Missing(_))
+                        | ("duplicate", CommitmentError::Duplicate(_))
+                        | ("malformed", CommitmentError::Malformed(_))
+                        | ("chain", CommitmentError::WrongChain)
+                        | ("seal", CommitmentError::WrongSeal)
+                ),
+                "expected {expected}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolver_enforces_opret_locator_and_scan_limit() {
+        let mut seal = seal();
+        let input = seal.outpoint.to_bitcoin().unwrap();
+        let standard_dbc = build_opret(&[0xa5; 32]);
+        let rgb_pq = build_opret(&RgbPqCommitment::new(&seal, [0xa5; 32]).encode());
+        let backend = spent_backend(&seal, spending_tx([input], vec![standard_dbc, rgb_pq]));
+        let resolver = SealResolver::new(&backend);
+        assert!(matches!(
+            resolver.resolve(&seal).unwrap(),
+            SealState::ClosedInvalid { .. }
+        ));
+        seal.commitment_locator = CommitmentLocator::OpretVout(0);
+        assert!(matches!(
+            resolver.resolve(&seal).unwrap(),
+            SealState::ClosedInvalid { .. }
+        ));
+        seal.commitment_locator = CommitmentLocator::OpretVout(1);
+        assert!(matches!(
+            resolver.resolve(&seal).unwrap(),
+            SealState::ClosedValid { .. }
+        ));
+        let limits = VerifyLimits {
+            max_scan_window: 1,
+            ..VerifyLimits::DEFAULT
+        };
+        assert!(matches!(
+            SealResolver::with_limits(&backend, limits)
+                .resolve(&seal)
+                .unwrap(),
+            SealState::Unknown { .. }
+        ));
+    }
+
     // ----- DoS-defence / verification-budget tests (fail closed) -----
 
     #[test]
@@ -766,42 +1026,86 @@ mod tests {
     }
 
     #[test]
-    fn resolver_p2mr_ret_without_pq_leaf_fails_closed() {
-        // Without a PQ leaf configured, a p2mr-ret close must fail closed.
+    fn resolver_p2mr_ret_checks_the_expected_mpc_leaf() {
+        let pq = [0x51];
+        let mpc = [0xb9; 32];
         let mut seal = seal();
         seal.commitment_locator = CommitmentLocator::P2mrRetLeaf;
-        let b = FakeBackend {
-            chain: BtqChainId::BitcoinQuantumRegtest,
-            out: Some(p2mr_output(&seal, true)), // spent
-            spend: Some(BtqTx {
-                txid: "ff".into(),
-                raw: vec![],
-                status: TxStatus::Confirmed {
-                    height: 100,
-                    block_hash: "ab".into(),
-                    confirmations: 6,
-                    time: 0,
-                },
-            }),
-        };
-        let r = SealResolver::new(&b); // no pq_leaf
-        let state = r.resolve(&seal).unwrap();
-        // Must be ClosedInvalid (commitment missing/malformed), never ClosedValid.
-        assert!(
-            matches!(state, SealState::ClosedInvalid { .. }),
-            "p2mr-ret without PQ leaf must fail closed, got {state:?}"
+        seal.script_leaf_hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, &pq);
+        let spend = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![vec![0x51]]);
+        let root_for =
+            |chain, mpc| rgb_pq_commit::build_p2mr_ret_tree_for_seal(chain, mpc, &pq).root;
+        seal.p2mr_root = root_for(seal.chain_id, mpc);
+        let backend = spent_backend(&seal, spend.clone());
+        let resolver = SealResolver::new(&backend);
+        assert!(matches!(
+            resolver.with_expected_mpc(mpc).resolve(&seal).unwrap(),
+            SealState::ClosedInvalid {
+                reason: InvalidSealCloseReason::Commitment(CommitmentError::Malformed(_)),
+                ..
+            }
+        ));
+        assert!(matches!(
+            SealResolver::new(&backend)
+                .with_pq_leaf(pq.to_vec())
+                .resolve(&seal)
+                .unwrap(),
+            SealState::ClosedInvalid {
+                reason: InvalidSealCloseReason::Commitment(CommitmentError::Missing(_)),
+                ..
+            }
+        ));
+        assert_invalid(
+            SealResolver::new(&backend)
+                .with_pq_leaf(vec![0x52])
+                .with_expected_mpc(mpc)
+                .resolve(&seal)
+                .unwrap(),
+            CommitmentError::WrongSeal.into(),
         );
+        let resolver = SealResolver::new(&backend)
+            .with_pq_leaf(pq.to_vec())
+            .with_expected_mpc(mpc);
+        assert!(matches!(
+            resolver.resolve(&seal).unwrap(),
+            SealState::ClosedValid { .. }
+        ));
+
+        for wrong_root in [
+            root_for(seal.chain_id, [0x42; 32]),
+            root_for(BtqChainId::BitcoinQuantumTestnet, mpc),
+            seal.script_leaf_hash,
+        ] {
+            seal.p2mr_root = wrong_root;
+            let backend = spent_backend(&seal, spend.clone());
+            let resolver = SealResolver::new(&backend)
+                .with_pq_leaf(pq.to_vec())
+                .with_expected_mpc(mpc);
+            assert!(matches!(
+                resolver.resolve(&seal).unwrap(),
+                SealState::ClosedInvalid {
+                    reason: InvalidSealCloseReason::Commitment(CommitmentError::Malformed(_)),
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]
     fn resolver_reorg_risk_policy_boundary() {
-        // P1-5: verify the confirmation-policy boundary that gates ReorgRisk.
-        let seal = seal();
-        let mut strict_seal = seal.clone();
-        strict_seal.confirmation_policy = rgb_pq_seal::ConfirmationPolicy::Depth(6);
-        assert_eq!(strict_seal.confirmation_policy.required_depth(), 6);
-        // A spend with 1 conf < 6 required → would be ReorgRisk (if commitment
-        // check passes). The resolver logic at resolver.rs:237-243 enforces this.
+        let mut seal = seal();
+        seal.confirmation_policy = ConfirmationPolicy::Depth(6);
+        let commitment = build_opret(&RgbPqCommitment::new(&seal, [0xa5; 32]).encode());
+        let spend = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![commitment]);
+        let backend = spent_backend(&seal, spend);
+        assert!(matches!(
+            SealResolver::new(&backend).resolve(&seal).unwrap(),
+            SealState::ReorgRisk {
+                confirmations: 1,
+                required: 6,
+                ..
+            }
+        ));
     }
 
     #[test]
