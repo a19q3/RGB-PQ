@@ -4,8 +4,10 @@
 //! `rgbstd` + `schemata`) to:
 //!   * load the official NIA (Non-Inflatable Asset) schema kit;
 //!   * issue a real NIA asset whose beneficiary owner-seal is a BTQ P2MR seal;
-//!   * validate a consignment against an arbitrary `ResolveWitness` (which, in
-//!     RGB-PQ, is the BTQ-backed `BtqWitnessResolver` in `rgb-pq-resolver`).
+//!   * validate a contract consignment against an arbitrary `ResolveWitness`
+//!     (which, in RGB-PQ, is the BTQ-backed `BtqWitnessResolver` in
+//!     `rgb-pq-resolver`);
+//!   * accept a transfer into Stock after validating RGB history and its PQ seals.
 //!
 //! Nothing here is mocked: this exercises the actual RGB consensus issuance
 //! and validation code paths. See `ARCHITECTURE.md` §3.4 and the NIA example
@@ -14,6 +16,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
+
+mod receive;
 
 use std::path::Path;
 
@@ -29,6 +33,7 @@ use rgbstd::persistence::Stock;
 use rgbstd::stl::{AssetSpec, ContractTerms, RicardianContract};
 use schemata::NonInflatableAsset;
 
+pub use receive::{accept_pq_transfer, PqSealProof};
 pub use rgbcore::validation::WitnessStatus;
 pub use rgbcore::ContractId;
 pub use rgbstd::containers::ValidKit;
@@ -176,8 +181,14 @@ pub fn issue_nia_to_btq_seal(
     })
 }
 
-/// Validate a consignment against a `ResolveWitness` (the BTQ-backed resolver
-/// in production). Returns the validated consignment or a typed error.
+/// Validate a **contract** consignment (genesis only) against a
+/// `ResolveWitness`.
+///
+/// This runs RGB's own validation and nothing more. It takes a
+/// `Consignment<false>`, so it cannot accept a transfer; to receive state use
+/// [`accept_pq_transfer`], which also checks every consumed PQ seal. The seals
+/// a genesis assigns to are still open here, and an open P2MR output cannot be
+/// authenticated as Dilithium-owned until it is spent.
 pub fn validate_consignment<R: ResolveWitness>(
     consignment: Consignment<false>,
     resolver: &R,

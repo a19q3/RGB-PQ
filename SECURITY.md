@@ -47,6 +47,11 @@ Bitcoin/BTQ transaction graph themselves. RGB-PQ inherits RGB's assumptions:
   (`VerifyP2MRCommitment`, `src/script/interpreter.cpp:2107`).
 - RGB-PQ trusts `btq-core`'s consensus rules for P2MR validation (it does not
   re-implement them in Rust).
+- **A consensus-valid spend says nothing about which scheme owns an output.**
+  Consensus runs whatever tapscript leaf the witness reveals (`OP_TRUE`, a
+  secp256k1 checksig, …) and accepts a leaf with an unknown leaf version without
+  executing any script. So the resolver, not the node, decides whether a close
+  proves post-quantum ownership (§4).
 
 ## 4. Dilithium / post-quantum ownership assumptions
 
@@ -54,10 +59,46 @@ Bitcoin/BTQ transaction graph themselves. RGB-PQ inherits RGB's assumptions:
   **enabled under `P2MR_TAPSCRIPT`** and **blocked under ordinary P2TR
   tapscript** (`src/script/interpreter.cpp:1272`).
 - Dilithium2 keys: pk 1312 B, sig 2420 B. Dilithium5 (pk 2592, sig 4627) is
-  feature-gated.
-- RGB-PQ **never** accepts a secp256k1 ownership path where PQ ownership is
-  required: `PqSigAlgo` has no secp256k1 variant, and `OwnerAlgoError::
-  Secp256k1NotAllowed` is returned on any attempt.
+  feature-gated in the seal type, but BTQ's `OP_CHECKSIGDILITHIUM` accepts
+  only Dilithium2-sized keys, so a Dilithium5 seal cannot be closed validly.
+- The seal's `owner_algo` is a label, not evidence. The resolver reads the
+  witness of the input that spends the seal:
+  - the leaf must be the canonical Dilithium public-key-hash leaf
+    (`OP_DUP OP_HASH160 <hash160(pk)> OP_EQUALVERIFY OP_CHECKSIGDILITHIUM`,
+    `PqSigAlgo::canonical_pkh_leaf_hash`), the pubkey must hash to it, and the
+    key and signature sizes must match the declared algorithm;
+  - the signature must carry `SIGHASH_ALL`, so the signer authorised every
+    output of the closing tx, commitment included;
+  - the control byte must be `0xc1` and the control block must rebuild the
+    whole tree to the on-chain program. Opret allows a single leaf, the
+    ownership leaf. P2MR-ret allows exactly one sibling, which must be the
+    unspendable commitment leaf for the expected precommitment.
+- Anything else is `ClosedInvalid(WrongOwnershipPath)`. That includes a tree
+  with a Dilithium leaf next to `OP_TRUE`, whether it is spent through
+  `OP_TRUE` (no key, no signature) or through the Dilithium leaf. The live e2e
+  closes such a tree both ways on a real node and checks the rejection.
+- Only the canonical single-key leaf is accepted. Dilithium multisig and other
+  PQ policies are not supported yet.
+- The resolver does **not** verify the Dilithium signature itself. It relies on
+  the close being confirmed under `btq-core` consensus for that, and on its own
+  checks for everything the consensus rules leave undetermined.
+- An **open** seal cannot be authenticated as Dilithium-owned: the program is a
+  hash of a tree whose leaves stay hidden until the output is spent.
+  `OpenUnspent` confirms the outpoint and its program only.
+
+## 4a. The commitment must name the transition
+
+- A close is `ClosedValid` only if the resolver was given the commitment it
+  must check (`SealResolver::with_expected_mpc`): the RGB transition MPC for
+  Opret, the funding precommitment for P2MR-ret. Without it the close is
+  `ClosedInvalid(Commitment(Unauthenticated))`.
+- `accept_pq_transfer` always supplies it. It validates the consignment with
+  RGB, then requires exactly one PQ seal proof per outpoint consumed anywhere in
+  the disclosed history and resolves each against its witness. A missing,
+  extra or duplicated proof, a seal that is not `ClosedValid`, or an unconfirmed
+  witness rejects the transfer before anything reaches Stock.
+- `validate_consignment` runs RGB validation only. It takes a contract
+  consignment and cannot accept a transfer.
 
 ## 5. Why P2MR alone is not full post-quantum security
 
@@ -98,14 +139,18 @@ spending it requires breaking Dilithium.*
 - A seal is only considered `ClosedValid` once its spending tx meets the
   configured finality depth (`OneConf` by default; use `Depth(N)` for higher
   assurance).
+- A close that a reorg removes resolves as `Unconfirmed` until it is mined
+  again. The live e2e checks `ClosedValid` → `Unconfirmed` → `ClosedValid`
+  around `invalidateblock`.
 
 ## 8. Indexer equivocation risk
 
 - The indexer is a **cache**; it does not make consensus decisions. Final
   verification is done by the resolver against the chain backend.
 - A compromised/buggy indexer could return stale or wrong spend data. The
-  resolver re-checks outpoint existence, P2MR root, leaf, ownership algo,
-  commitment binding, and confirmation depth against the backend.
+  resolver re-checks outpoint existence, the P2MR program, the spending witness
+  and the whole tree, the transition commitment, and confirmation depth against
+  the backend.
 - For high assurance, run your own BTQ node + indexer; do not trust a
   third-party indexer.
 
@@ -117,6 +162,9 @@ spending it requires breaking Dilithium.*
 - RPC is trusted for: transaction/status fetch, broadcast, inclusion proofs.
 - RPC is **not** trusted for: consensus correctness (that is `btq-core`
   consensus), or for the binding digest (recomputed client-side).
+- The backend is trusted for the view of the best chain. The resolver checks
+  that the inclusion proof names the closing tx, but does not verify the
+  Merkle path against block headers or chainwork. Run the node yourself.
 
 ## 10. Commitment replay risk
 
@@ -142,8 +190,10 @@ spending it requires breaking Dilithium.*
 - RGB consensus rejects malformed consignments (`ValidationError`). RGB-PQ adds
   typed errors for malformed seals (`MalformedSealError`) and commitments
   (`CommitmentError::Malformed`).
-- Always validate a received consignment with `validate_consignment(...)` using
-  a resolver you control before accepting state.
+- Receive transfers with `accept_pq_transfer(...)` and a BTQ backend you
+  control. It validates the RGB consignment and checks every consumed
+  outpoint in its disclosed history against the corresponding confirmed PQ
+  seal closure before importing state into Stock (§4a).
 
 ### 12a. DoS / verification-budget defence
 
@@ -182,9 +232,9 @@ have:
 
 - secp256k1 (ECDSA/Schnorr) is broken by a sufficiently large quantum computer
   (Shor). A seal whose ownership path is secp256k1 provides **no** PQ security.
-- RGB-PQ makes secp256k1 ownership unrepresentable as a `PqSigAlgo`, so code
-  that requires PQ ownership cannot accidentally accept it. This is enforced by
-  the type system and tested.
+- The resolver enforces the Dilithium script, witness and full tree checks
+  before reporting `ClosedValid` (§4). `OpenUnspent` reports output availability
+  and its program only.
 
 ## 16. What is local-regtest only
 

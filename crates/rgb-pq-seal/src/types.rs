@@ -214,6 +214,33 @@ impl PqSigAlgo {
     /// The expected BTQ opcode for a single-key Dilithium checksig leaf
     /// (`OP_CHECKSIGDILITHIUM = 0xbb`).
     pub const CHECKSIG_OPCODE: u8 = 0xbb;
+
+    /// Build the canonical ownership leaf for a Dilithium public key:
+    /// `OP_DUP OP_HASH160 <hash160(pubkey)> OP_EQUALVERIFY OP_CHECKSIGDILITHIUM`.
+    ///
+    /// Returns `None` unless `pubkey` has the key length of this algorithm.
+    pub fn canonical_pkh_leaf(self, pubkey: &[u8]) -> Option<Vec<u8>> {
+        use bitcoin::hashes::{hash160, Hash};
+        if pubkey.len() != self.pk_len() {
+            return None;
+        }
+        let mut leaf = vec![0x76, 0xa9, 0x14];
+        leaf.extend(hash160::Hash::hash(pubkey).to_byte_array());
+        leaf.extend([0x88, Self::CHECKSIG_OPCODE]);
+        Some(leaf)
+    }
+
+    /// The 20-byte key hash of a canonical ownership leaf, or `None` for any
+    /// other script. A leaf accepted here has no opcode but
+    /// `OP_CHECKSIGDILITHIUM`, so it cannot spend through another scheme.
+    pub fn canonical_pkh_leaf_hash(self, leaf: &[u8]) -> Option<&[u8; 20]> {
+        match leaf {
+            [0x76, 0xa9, 0x14, hash @ .., 0x88, Self::CHECKSIG_OPCODE] if hash.len() == 20 => {
+                hash.first_chunk()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for PqSigAlgo {
@@ -567,6 +594,38 @@ mod tests {
                 rgb_pq_core::OwnerAlgoError::FeatureGated(_)
             ))
         ));
+    }
+
+    #[test]
+    fn canonical_pkh_leaf_accepts_only_the_dilithium_pkh_form() {
+        let dilithium2 = PqSigAlgo::Dilithium2;
+        let pubkey = [0x42; 1312];
+        let leaf = dilithium2.canonical_pkh_leaf(&pubkey).unwrap();
+        assert_eq!(leaf.len(), 25);
+        assert_eq!(*leaf.last().unwrap(), PqSigAlgo::CHECKSIG_OPCODE);
+        assert_eq!(
+            dilithium2.canonical_pkh_leaf_hash(&leaf).copied(),
+            Some(bitcoin::hashes::hash160::Hash::hash(&pubkey).to_byte_array())
+        );
+        // Any other key length is not a leaf of this algorithm.
+        assert!(dilithium2.canonical_pkh_leaf(&pubkey[..1311]).is_none());
+        assert!(PqSigAlgo::Dilithium5.canonical_pkh_leaf(&pubkey).is_none());
+
+        // Everything but the exact canonical script is rejected.
+        let mut secp = leaf.clone();
+        *secp.last_mut().unwrap() = 0xac; // OP_CHECKSIG
+        let mut p2pk = vec![0x4d, 0x20, 0x05]; // PUSHDATA2 <1312> <pubkey> OP_CHECKSIGDILITHIUM
+        p2pk.extend(pubkey);
+        p2pk.push(PqSigAlgo::CHECKSIG_OPCODE);
+        for script in [
+            vec![0x51], // OP_TRUE
+            vec![],
+            leaf[..24].to_vec(),
+            secp,
+            p2pk,
+        ] {
+            assert!(dilithium2.canonical_pkh_leaf_hash(&script).is_none());
+        }
     }
 
     #[test]

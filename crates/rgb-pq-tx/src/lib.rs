@@ -127,14 +127,15 @@ impl<'a> BtqTxOps<'a> {
             .get("scriptPubKey")
             .and_then(Value::as_str)
             .unwrap_or("");
-        match hex::decode(script).as_deref() {
-            Ok([0x76, 0xa9, 0x14, hash @ .., 0x88, PqSigAlgo::CHECKSIG_OPCODE])
-                if hash.len() == 20 =>
-            {
-                Ok((address, dilithium_pubkeyhash_leaf_hex(script)))
-            }
-            _ => Err(rgb_pq_core::InvalidSealCloseReason::WrongOwnershipPath.into()),
+        let decoded = hex::decode(script).ok();
+        if !decoded.as_deref().is_some_and(|leaf| {
+            PqSigAlgo::Dilithium2
+                .canonical_pkh_leaf_hash(leaf)
+                .is_some()
+        }) {
+            return Err(rgb_pq_core::InvalidSealCloseReason::WrongOwnershipPath.into());
         }
+        Ok((address, dilithium_pubkeyhash_leaf_hex(script)))
     }
 
     /// Create and fund a P2MR output with a single Dilithium checksig leaf.

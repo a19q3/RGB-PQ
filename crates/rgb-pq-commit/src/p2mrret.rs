@@ -290,7 +290,9 @@ pub fn build_p2mr_ret_tree_for_seal(
 ///
 /// This recomputes the commitment leaf from `seal.chain_id` + `mpc` (the leaf
 /// does not depend on the outpoint), derives the expected root from the PQ
-/// leaf, and checks it equals `seal.p2mr_root`.
+/// leaf, and checks it equals `seal.p2mr_root`. `pq_leaf_script` must be the
+/// canonical Dilithium pubkey-hash leaf of `seal.owner_algo`; a tree with any
+/// other leaf may hide a non-PQ spend path.
 ///
 /// Enforces [`VerifyLimits::DEFAULT`] on tree depth, leaf/control/witness
 /// sizes. Fails closed (`Err`) on any breach.
@@ -311,6 +313,16 @@ pub fn verify_p2mr_ret_bounded(
 ) -> RgbPqResult<()> {
     // DoS-defence bounds on the PQ leaf and (later) witness material.
     limits.check_leaf_size(pq_leaf_script.len())?;
+    if seal
+        .owner_algo
+        .canonical_pkh_leaf_hash(pq_leaf_script)
+        .is_none()
+    {
+        return Err(CommitmentError::Malformed(
+            "pq leaf is not a canonical Dilithium pubkey-hash script".into(),
+        )
+        .into());
+    }
     let tree = build_p2mr_ret_tree_for_seal(seal.chain_id, mpc, pq_leaf_script);
     limits.check_tree_depth(tree.commitment_leaf.depth as u32)?;
     limits.check_leaf_size(tree.commitment_leaf.script.len())?;
@@ -401,9 +413,16 @@ fn strip_opreturn_script(script: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgb_pq_core::RgbPqError;
     use rgb_pq_seal::{
         BtqChainId, BtqOutpoint, BtqTxid, CommitmentLocator, ConfirmationPolicy, PqSigAlgo,
     };
+
+    fn pq_leaf() -> Vec<u8> {
+        PqSigAlgo::Dilithium2
+            .canonical_pkh_leaf(&[0x42; 1312])
+            .expect("Dilithium2 key length")
+    }
 
     fn seal() -> BtqP2mrSeal {
         BtqP2mrSeal::new(
@@ -521,7 +540,7 @@ mod tests {
     #[test]
     fn verify_p2mr_ret_succeeds_for_consistent_seal() {
         let mpc = [0xa5; 32];
-        let pq_leaf = vec![0x51];
+        let pq_leaf = pq_leaf();
         // Build a tree, then set the seal's root to the tree root.
         let mut seal = seal();
         let tree = build_p2mr_ret_tree_for_seal(seal.chain_id, mpc, &pq_leaf);
@@ -532,18 +551,40 @@ mod tests {
     #[test]
     fn verify_p2mr_ret_rejects_wrong_root() {
         let seal = seal();
-        assert!(verify_p2mr_ret(&seal, [0xa5; 32], &[0x51]).is_err());
+        assert!(verify_p2mr_ret(&seal, [0xa5; 32], &pq_leaf()).is_err());
     }
 
     #[test]
     fn verify_p2mr_ret_rejects_wrong_chain_payload() {
         let mpc = [0xa5; 32];
-        let pq_leaf = vec![0x51];
+        let pq_leaf = pq_leaf();
         let mut seal = seal();
         let tree = build_p2mr_ret_tree_for_seal(seal.chain_id, mpc, &pq_leaf);
         seal.p2mr_root = tree.root;
         seal.chain_id = BtqChainId::BitcoinQuantumTestnet; // mismatch with payload
         assert!(verify_p2mr_ret(&seal, mpc, &pq_leaf).is_err());
+    }
+
+    #[test]
+    fn verify_p2mr_ret_rejects_non_pq_leaves() {
+        let mpc = [0xa5; 32];
+        let mut seal = seal();
+        // A matching root is not enough: the other leaf must be canonical.
+        for pq_leaf in [
+            vec![0x51], // OP_TRUE
+            vec![],
+            vec![
+                0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88,
+                0xac,
+            ], // secp256k1 checksig
+        ] {
+            let tree = build_p2mr_ret_tree_for_seal(seal.chain_id, mpc, &pq_leaf);
+            seal.p2mr_root = tree.root;
+            assert!(matches!(
+                verify_p2mr_ret(&seal, mpc, &pq_leaf),
+                Err(RgbPqError::Commitment(CommitmentError::Malformed(_)))
+            ));
+        }
     }
 
     #[test]

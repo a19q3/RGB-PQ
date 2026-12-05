@@ -23,7 +23,7 @@
 
 mod live_transfer;
 
-pub use live_transfer::{run_live_flow, run_live_p2mr_ret_flow};
+pub use live_transfer::{run_live_flow, run_live_non_pq_rejection_flow, run_live_p2mr_ret_flow};
 
 use std::env;
 use std::path::PathBuf;
@@ -172,8 +172,8 @@ pub fn run_offline_flow() -> usize {
         payload.len()
     );
 
-    // 9. resolver verifies the commitment present in (synthetic) outputs
-    //    (Component 6).
+    // 9. resolver verifies the commitment to `mpc` present in (synthetic)
+    //    outputs (Component 6).
     use bitcoin::script::PushBytesBuf;
     let mut pb = PushBytesBuf::new();
     let _ = pb.extend_from_slice(&payload);
@@ -182,10 +182,14 @@ pub fn run_offline_flow() -> usize {
         .push_slice(pb)
         .into_script()
         .into_bytes();
-    let scan = verify_commitment_in_outputs(&seal, [(0u32, spk.as_slice())]).unwrap();
+    let scan = verify_commitment_in_outputs(&seal, [(0u32, spk.as_slice())], mpc).unwrap();
     assert!(matches!(scan, CommitmentScan::Found));
+    assert!(
+        verify_commitment_in_outputs(&seal, [(0u32, spk.as_slice())], [0x5a; 32]).is_err(),
+        "a commitment to another transition must not verify"
+    );
     steps += 1;
-    println!("[e2e] resolver detected valid commitment in closing tx outputs");
+    println!("[e2e] resolver detected the commitment to the expected transition");
 
     // 10. domain separation: digest changes with chain (Component 2).
     let mut other = seal.clone();
@@ -287,11 +291,14 @@ pub fn run_live_dilithium_rotation_flow(client: &mut BtqRpcClient) -> usize {
     steps
 }
 
-/// Run the strict live **reorg simulation**: fund a P2MR output, close it,
-/// mine 1 block, then invalidate that block (simulate a reorg) and verify the
-/// close transaction is no longer confirmed. Returns steps.
+/// Run the strict live **reorg simulation**: fund a Dilithium2 P2MR output,
+/// close it through its Dilithium leaf with the RGB-PQ commitment, mine 1
+/// block, then invalidate that block (simulate a reorg) and check that the
+/// resolver stops validating the close until it is mined again. Returns steps.
 pub fn run_live_reorg_simulation(client: &mut BtqRpcClient) -> usize {
-    use rgb_pq_tx::BtqTxOps;
+    use rgb_pq_resolver::{SealResolver, SealState};
+    use rgb_pq_seal::PqSigAlgo;
+    use rgb_pq_tx::{compute_tapleaf_hash, seal_from_p2mr, BtqTxOps};
 
     let mut steps = 0;
 
@@ -315,49 +322,62 @@ pub fn run_live_reorg_simulation(client: &mut BtqRpcClient) -> usize {
     let ops = BtqTxOps::new(client);
     ops.generate(110, &miner).expect("mine 110");
 
-    // 1. Fund a P2MR output.
+    // 1. Fund a P2MR output owned by a Dilithium2 key.
+    let (_, leaf_hex) = ops.new_dilithium_pkh_leaf().expect("Dilithium2 key");
+    let leaf_hash = compute_tapleaf_hash(&hex::decode(&leaf_hex).expect("leaf hex"));
     let p2mr = ops
-        .create_fund_p2mr("51", 0.5, "reorg-seal")
+        .create_fund_p2mr(&leaf_hex, 0.5, "reorg-seal")
         .expect("fund p2mr");
     ops.generate(1, &miner).expect("mine funding");
     wait_for_p2mr_spendable(client, &p2mr, &miner);
+    let outpoint =
+        live_transfer::p2mr_outpoint(client, &p2mr.funding_txid, &p2mr.script_pubkey_hex);
+    let mut seal = seal_from_p2mr(
+        client.chain(),
+        &p2mr,
+        outpoint.vout,
+        leaf_hash,
+        PqSigAlgo::Dilithium2,
+    )
+    .expect("reorg seal");
     steps += 1;
 
-    // 2. Close the seal.
-    let dest = client
-        .call("getnewaddress", &[])
-        .ok()
-        .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or_default();
-    let (unsigned, _, _) = ops
-        .create_p2mr_spend(&p2mr.p2mr_id, &dest, 0.2, 0.0001)
-        .expect("create spend");
+    // 2. Close the seal through its Dilithium leaf, committing to `mpc`.
+    let mpc = [0xa5; 32];
+    let unsigned = live_transfer::unsigned_opret_close(&ops, &p2mr.p2mr_id, &mut seal, &miner, mpc);
     let signed = ops.sign_p2mr_tx(&unsigned, &p2mr.p2mr_id).expect("sign");
     let close_txid = ops.broadcast(&signed).expect("broadcast");
+    let close_id = close_txid.parse().expect("close txid");
+    let resolver = SealResolver::new(client).with_expected_mpc(mpc);
+    let resolve = || {
+        resolver
+            .resolve_with_spending_txid(&seal, close_id)
+            .expect("resolve close")
+    };
+    let is_valid = |state: &SealState| matches!(state, SealState::ClosedValid { .. });
 
     // 3. Mine 1 block containing the close.
     let block_hashes = ops.generate(1, &miner).expect("mine close");
-    let close_block = block_hashes.first().expect("block hash");
+    let close_block = block_hashes.first().expect("block hash").clone();
     steps += 1;
 
-    // 4. Verify close is confirmed.
-    let confs_before = client
-        .call("gettransaction", &[close_txid.clone().into(), true.into()])
-        .ok()
-        .and_then(|v| v.get("confirmations").and_then(Value::as_u64))
-        .unwrap_or(0);
-    assert!(confs_before >= 1, "close must be confirmed before reorg");
+    // 4. The confirmed close resolves as valid.
+    let state = resolve();
+    assert!(
+        is_valid(&state),
+        "a confirmed Dilithium close must resolve as valid, got {state:?}"
+    );
     steps += 1;
-    println!("[e2e-reorg] close confirmed at {confs_before} confs before reorg");
+    println!("[e2e-reorg] resolver: ClosedValid before the reorg");
 
     // 5. Invalidate the block → simulate reorg.
     client
-        .call("invalidateblock", &[close_block.clone().into()])
+        .call("invalidateblock", &[close_block.into()])
         .expect("invalidateblock");
     std::thread::sleep(std::time::Duration::from_millis(500));
     steps += 1;
 
-    // 6. Verify the close is now unconfirmed (reorg removed it).
+    // 6. The close is no longer confirmed and the resolver must not validate it.
     let confs_after = client
         .call("gettransaction", &[close_txid.clone().into(), true.into()])
         .ok()
@@ -367,13 +387,50 @@ pub fn run_live_reorg_simulation(client: &mut BtqRpcClient) -> usize {
         confs_after == 0 || confs_after == 999,
         "close must be unconfirmed/unknown after reorg, got {confs_after}"
     );
+    let state = resolve();
+    assert!(
+        !is_valid(&state),
+        "a close removed by a reorg must not stay valid, got {state:?}"
+    );
     steps += 1;
-    println!("[e2e-reorg] close unconfirmed after reorg (confs={confs_after}) → resolver would report Unconfirmed/ReorgRisk");
+    println!("[e2e-reorg] resolver after the reorg: {state:?}");
 
-    // 7. Re-mine to restore.
-    let _ = ops.generate(1, &miner);
+    // 7. Re-mine to restore. The block must differ from the invalidated one:
+    //    regtest would rebuild a byte-identical block (same coinbase address,
+    //    same txs, same second) and reject it as a duplicate.
+    let reminer = client
+        .call("getnewaddress", &[])
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default();
+    assert_ne!(
+        reminer, miner,
+        "the re-mine needs a different coinbase address"
+    );
+    ops.generate(1, &reminer).expect("re-mine the close");
     steps += 1;
-    println!("[e2e-reorg] re-mined to restore chain");
+
+    // 8. Once the close is mined again it is valid again.
+    let tx = client
+        .call(
+            "getrawtransaction",
+            &[close_txid.clone().into(), true.into()],
+        )
+        .expect("fetch re-mined close");
+    println!(
+        "[e2e-reorg] re-mined close: confirmations={}, blockhash={}",
+        tx.get("confirmations").and_then(Value::as_u64).unwrap_or(0),
+        tx.get("blockhash")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+    );
+    let state = resolve();
+    assert!(
+        is_valid(&state),
+        "a re-mined Dilithium close must resolve as valid again, got {state:?}"
+    );
+    steps += 1;
+    println!("[e2e-reorg] resolver: ClosedValid again after re-mining");
 
     steps
 }

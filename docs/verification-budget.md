@@ -60,12 +60,14 @@ Run: `cargo test -p rgb-pq-bench --release -- --nocapture`
 | `bench_p2mr_leaf_verify` | Tapleaf hash |
 | `bench_p2mr_ret_commitment_verify` | full P2MR-ret tree + proof verify |
 | `bench_dilithium_verify` | PQ witness size-budget check |
-| `bench_resolve_closed_valid` | resolver happy-path latency |
-| `bench_resolve_closed_invalid` | resolver rejection latency |
+| `bench_resolve_closed_valid` | resolver over a canonical Dilithium Opret close: witness hashing, whole-tree root, commitment, finality |
+| `bench_resolve_closed_invalid` | resolver rejecting a `{Dilithium, OP_TRUE}` close spent through `OP_TRUE` |
 | `bench_indexer_reorg_rollback` | indexer rollback latency |
 | `bench_full_transfer_verify` | opret + p2mr-ret combined verify |
 
-Every benchmark asserts it completes within the resolver DoS budget.
+Every benchmark asserts it completes within the resolver DoS budget, and
+`bench_fixtures_reach_the_intended_state` checks that the resolver benchmarks
+measure the paths their names claim.
 
 ## Release-report language
 

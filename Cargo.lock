@@ -1218,6 +1218,7 @@ dependencies = [
 name = "rgb-pq-bench"
 version = "0.1.0"
 dependencies = [
+ "bitcoin",
  "hex",
  "rgb-pq-chain",
  "rgb-pq-commit",

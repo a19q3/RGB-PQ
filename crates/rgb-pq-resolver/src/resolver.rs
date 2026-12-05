@@ -1,15 +1,21 @@
 //! P2MR seal resolver (Component 6).
 //!
 //! The resolver checks the seal's outpoint and P2MR root, verifies that the
-//! closing transaction spends the outpoint and checks the commitment and
-//! confirmation policy. For P2MR-ret it also checks the seal's PQ leaf hash
-//! and the expected MPC. The BTQ node enforces script execution and signatures.
+//! closing transaction spends the outpoint through a canonical Dilithium
+//! tree, and checks the commitment and confirmation policy. The BTQ node
+//! enforces script execution and verifies the signature.
+//!
+//! A close is [`SealState::ClosedValid`] only when the whole script tree is
+//! reconstructed from the spending witness and the commitment matches the
+//! transition supplied by the caller. The seal's `owner_algo` label alone
+//! never authenticates a close.
 
+use bitcoin::hashes::{hash160, Hash};
+use bitcoin::{OutPoint, TxIn};
 use rgb_pq_chain::{BtqChainBackend, BtqInclusionProof, BtqTx, BtqTxOut, TxStatus};
-use rgb_pq_commit::p2mrret::verify_p2mr_ret_bounded;
 use rgb_pq_commit::{
-    compute_tapleaf_hash, MpcCommitment, RgbPqCommitment, COMMITMENT_MAGIC,
-    P2MR_COMMITMENT_LEAF_VERSION,
+    commitment_leaf_script, compute_tapbranch_hash, compute_tapleaf_hash, MpcCommitment,
+    RgbPqCommitment, COMMITMENT_MAGIC, P2MR_COMMITMENT_LEAF_VERSION,
 };
 use rgb_pq_core::{
     BudgetGuard, ChainConfusion, CommitmentError, InvalidSealCloseReason, OwnerAlgoError,
@@ -20,10 +26,11 @@ use rgb_pq_seal::{BtqOutpoint, BtqP2mrSeal, PqSigAlgo};
 /// The resolved state of a seal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SealState {
-    /// The seal's outpoint exists and is unspent.
+    /// The seal's outpoint exists, matches the declared P2MR root and is unspent.
+    /// This state does not authenticate ownership of the open output.
     OpenUnspent,
     /// The seal was closed validly: a spending tx with the right ownership
-    /// path, a valid commitment, and enough confirmations.
+    /// path, a commitment to the expected transition, and enough confirmations.
     ClosedValid {
         /// The txid that closed the seal.
         spending_txid: String,
@@ -84,16 +91,15 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
         }
     }
 
-    /// Set the expected PQ spend leaf script for P2MR-ret verification.
-    /// The resolver uses this script and [`Self::with_expected_mpc`] to
-    /// reconstruct the two-leaf tree and check it against the seal's root.
+    /// Pin the expected PQ leaf in addition to checking the spending witness.
     pub fn with_pq_leaf(mut self, pq_leaf_script: Vec<u8>) -> Self {
         self.pq_leaf_script = Some(pq_leaf_script);
         self
     }
 
-    /// Set the expected MPC commitment derived from the RGB transition proof.
-    /// This is required for P2MR-ret and also checks the MPC in an opret payload.
+    /// Set the commitment every valid close must carry: the RGB transition
+    /// MPC for Opret or the funding precommitment for P2MR-ret. Without it a
+    /// close is never [`SealState::ClosedValid`].
     pub fn with_expected_mpc(mut self, mpc: MpcCommitment) -> Self {
         self.expected_mpc = Some(mpc);
         self
@@ -214,25 +220,32 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
             Err(err) => return Ok(invalid(err.into())),
         };
 
-        // 5. Check the previous output reference. The BTQ node validates the
-        // signatures and enforces the P2MR script path.
-        if !spends_outpoint_inputs(seal, tx.input.iter().map(|input| input.previous_output)) {
+        // 5. The input spending the seal must use the canonical Dilithium
+        //    leaf, and its control block must reconstruct the whole tree.
+        let Some(input) =
+            unique_spending_input(seal, tx.input.iter(), |input| input.previous_output)
+        else {
             return Ok(invalid(InvalidSealCloseReason::NotSpentByTx));
-        }
-        if !is_pq_owner_algo(seal.owner_algo) {
+        };
+        let Some(control) = self.verify_pq_spend(seal, input)? else {
             return Ok(invalid(InvalidSealCloseReason::WrongOwnershipPath));
-        }
+        };
 
-        // 6. commitment present + bound (wrong-seal/wrong-chain/duplicate).
+        // 6. commitment present + bound (wrong-seal/wrong-chain/duplicate/
+        // transition).
         //
+        // A commitment not compared with the transition the caller validates
+        // does not show which state was committed, so it is always required.
+        let Some(expected_mpc) = self.expected_mpc else {
+            return Ok(invalid(CommitmentError::Unauthenticated.into()));
+        };
         // Branch by commitment scheme:
         //   * opret  → scan the closing tx outputs for the OP_RETURN payload
-        //   * p2mr-ret → verify the commitment leaf is bound to the P2MR root
-        //               (needs the expected PQ leaf script)
+        //   * p2mr-ret → verify the sibling is the canonical commitment leaf
         let commitment_scan = if seal.commitment_locator.is_p2mr_ret() {
-            self.scan_p2mr_ret_commitment(seal)
+            self.scan_p2mr_ret_commitment(seal, &control[1..], expected_mpc)
         } else {
-            scan_commitment(&tx, seal, &self.limits, self.expected_mpc)
+            scan_commitment(&tx, seal, &self.limits, expected_mpc)
         };
         let error = match commitment_scan {
             Ok(CommitmentScan::Found) => None,
@@ -299,22 +312,80 @@ impl<'a, B: BtqChainBackend> SealResolver<'a, B> {
         })
     }
 
-    /// Reconstruct the P2MR-ret root and verify inclusion of the expected MPC
-    /// in the output whose root was checked by `verify_p2mr_output`.
-    fn scan_p2mr_ret_commitment(&self, seal: &BtqP2mrSeal) -> RgbPqResult<CommitmentScan> {
-        let Some(pq_leaf) = &self.pq_leaf_script else {
-            return Ok(CommitmentScan::Malformed(
-                "p2mr-ret: no PQ leaf configured on resolver".into(),
-            ));
-        };
-        let Some(mpc) = self.expected_mpc else {
-            return Ok(CommitmentScan::Missing);
-        };
-        self.limits.check_leaf_size(pq_leaf.len())?;
-        if compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, pq_leaf) != seal.script_leaf_hash {
-            return Ok(CommitmentScan::WrongSeal);
+    /// Check the target input's witness and authenticate the entire tree.
+    fn verify_pq_spend<'w>(
+        &self,
+        seal: &BtqP2mrSeal,
+        input: &'w TxIn,
+    ) -> RgbPqResult<Option<&'w [u8]>> {
+        let witness = &input.witness;
+        self.limits.check_witness_size(witness.size())?;
+        let annex = witness.len() >= 2
+            && witness
+                .last()
+                .is_some_and(|item| item.first() == Some(&0x50));
+        if !input.script_sig.is_empty() || witness.len() != 4 + usize::from(annex) {
+            return Ok(None);
         }
-        verify_p2mr_ret_bounded(seal, mpc, pq_leaf, &self.limits)?;
+        let (Some(signature), Some(pubkey), Some(leaf), Some(control)) = (
+            witness.nth(0),
+            witness.nth(1),
+            witness.nth(2),
+            witness.nth(3),
+        ) else {
+            return Ok(None);
+        };
+        self.limits.check_leaf_size(leaf.len())?;
+        self.limits.check_control_block_size(control.len())?;
+
+        // Match the wallet's canonical Dilithium pubkey-hash script.
+        let Some(key_hash) = seal.owner_algo.canonical_pkh_leaf_hash(leaf) else {
+            return Ok(None);
+        };
+        if PqSigAlgo::from_byte(seal.owner_algo.to_byte()).is_err()
+            || pubkey.len() != seal.owner_algo.pk_len()
+            || *key_hash != hash160::Hash::hash(pubkey).to_byte_array()
+            || signature.len() != seal.owner_algo.sig_len() + 1
+            || signature.last() != Some(&0x01) // SIGHASH_ALL binds the outputs.
+            || self.pq_leaf_script.as_deref().is_some_and(|expected| expected != leaf)
+        {
+            return Ok(None);
+        }
+
+        let leaf_hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, leaf);
+        if leaf_hash != seal.script_leaf_hash {
+            return Ok(None);
+        }
+        let depth = u32::from(seal.commitment_locator.is_p2mr_ret());
+        self.limits.check_tree_depth(depth)?;
+        // BTQ sets the low control-byte bit for P2MR. Opret has only the
+        // ownership leaf. P2MR-ret may have exactly one commitment sibling.
+        // Any other shape leaves room for a non-PQ spend path.
+        const CONTROL_BYTE: u8 = P2MR_COMMITMENT_LEAF_VERSION | 1;
+        let root = match control {
+            [CONTROL_BYTE] if depth == 0 => leaf_hash,
+            [CONTROL_BYTE, sibling @ ..] if depth == 1 && sibling.len() == 32 => {
+                compute_tapbranch_hash(&leaf_hash, sibling.try_into().expect("32-byte sibling"))
+            }
+            _ => return Ok(None),
+        };
+        Ok((root == seal.p2mr_root).then_some(control))
+    }
+
+    fn scan_p2mr_ret_commitment(
+        &self,
+        seal: &BtqP2mrSeal,
+        sibling: &[u8],
+        mpc: MpcCommitment,
+    ) -> RgbPqResult<CommitmentScan> {
+        let commitment_leaf = commitment_leaf_script(seal.chain_id, mpc);
+        self.limits.check_leaf_size(commitment_leaf.len())?;
+        let commitment_hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, &commitment_leaf);
+        if sibling != commitment_hash {
+            return Ok(CommitmentScan::Malformed(
+                "p2mr-ret sibling is not the expected commitment leaf".into(),
+            ));
+        }
         Ok(CommitmentScan::Found)
     }
 }
@@ -353,7 +424,7 @@ fn scan_commitment(
     tx: &bitcoin::Transaction,
     seal: &BtqP2mrSeal,
     limits: &VerifyLimits,
-    expected_mpc: Option<MpcCommitment>,
+    expected_mpc: MpcCommitment,
 ) -> RgbPqResult<CommitmentScan> {
     scan_opret_outputs(
         seal,
@@ -366,35 +437,38 @@ fn scan_commitment(
     )
 }
 
-/// Scan decoded (vout, scriptPubKey) pairs for the RGB-PQ commitment bound to
-/// the seal. Returns an error if scanning exceeds the default [`VerifyLimits`].
+/// Scan decoded (vout, scriptPubKey) pairs for an RGB-PQ commitment bound to
+/// the seal and to the `expected_mpc` transition. Returns an error if scanning
+/// exceeds the default [`VerifyLimits`].
 pub fn verify_commitment_in_outputs<'a, I>(
     seal: &BtqP2mrSeal,
     outputs: I,
+    expected_mpc: MpcCommitment,
 ) -> RgbPqResult<CommitmentScan>
 where
     I: IntoIterator<Item = (u32, &'a [u8])>,
 {
-    verify_commitment_in_outputs_bounded(seal, outputs, &VerifyLimits::DEFAULT)
+    verify_commitment_in_outputs_bounded(seal, outputs, expected_mpc, &VerifyLimits::DEFAULT)
 }
 
 /// Bounded variant: enforce an explicit [`VerifyLimits`] policy.
 pub fn verify_commitment_in_outputs_bounded<'a, I>(
     seal: &BtqP2mrSeal,
     outputs: I,
+    expected_mpc: MpcCommitment,
     limits: &VerifyLimits,
 ) -> RgbPqResult<CommitmentScan>
 where
     I: IntoIterator<Item = (u32, &'a [u8])>,
 {
-    scan_opret_outputs(seal, outputs, limits, None)
+    scan_opret_outputs(seal, outputs, limits, expected_mpc)
 }
 
 fn scan_opret_outputs<'a>(
     seal: &BtqP2mrSeal,
     outputs: impl IntoIterator<Item = (u32, &'a [u8])>,
     limits: &VerifyLimits,
-    expected_mpc: Option<MpcCommitment>,
+    expected_mpc: MpcCommitment,
 ) -> RgbPqResult<CommitmentScan> {
     let guard = BudgetGuard::start(limits.max_resolver_time_ms);
     let mut first_opret: Option<u32> = None;
@@ -451,14 +525,12 @@ fn scan_opret_outputs<'a>(
     if c.seal_txid != *seal.outpoint.txid.as_bytes() || c.seal_vout != seal.outpoint.vout {
         return Ok(CommitmentScan::WrongSeal);
     }
-    if let Some(expected) = expected_mpc {
-        if c.mpc != expected {
-            return Err(CommitmentError::TransitionMismatch {
-                expected: hex::encode(expected),
-                actual: hex::encode(c.mpc),
-            }
-            .into());
+    if c.mpc != expected_mpc {
+        return Err(CommitmentError::TransitionMismatch {
+            expected: hex::encode(expected_mpc),
+            actual: hex::encode(c.mpc),
         }
+        .into());
     }
     Ok(CommitmentScan::Found)
 }
@@ -512,44 +584,59 @@ pub fn is_pq_owner_algo(algo: PqSigAlgo) -> bool {
 /// exact outpoint once.
 pub fn spends_outpoint(spending_tx: &BtqTx, seal: &BtqP2mrSeal) -> bool {
     spending_tx.decode().is_ok_and(|tx| {
-        spends_outpoint_inputs(seal, tx.input.iter().map(|input| input.previous_output))
+        unique_spending_input(seal, tx.input.iter(), |input| input.previous_output).is_some()
     })
 }
 
 /// Verify that the seal's outpoint occurs exactly once in the decoded inputs.
-pub fn spends_outpoint_decoded(seal: &BtqP2mrSeal, inputs: &[bitcoin::OutPoint]) -> bool {
-    spends_outpoint_inputs(seal, inputs.iter().copied())
+pub fn spends_outpoint_decoded(seal: &BtqP2mrSeal, inputs: &[OutPoint]) -> bool {
+    unique_spending_input(seal, inputs.iter().copied(), |outpoint| *outpoint).is_some()
 }
 
-fn spends_outpoint_inputs(
+fn unique_spending_input<T>(
     seal: &BtqP2mrSeal,
-    inputs: impl Iterator<Item = bitcoin::OutPoint>,
-) -> bool {
-    seal.outpoint.to_bitcoin().is_some_and(|target| {
-        !target.is_null()
-            && inputs
-                .filter(|outpoint| *outpoint == target)
-                .take(2)
-                .count()
-                == 1
-    })
+    inputs: impl Iterator<Item = T>,
+    prevout: impl Fn(&T) -> OutPoint,
+) -> Option<T> {
+    let target = seal.outpoint.to_bitcoin()?;
+    if target.is_null() {
+        return None;
+    }
+    let mut matches = inputs.filter(|input| prevout(input) == target);
+    let input = matches.next()?;
+    matches.next().is_none().then_some(input)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitcoin::{consensus::serialize, OutPoint, Transaction, TxIn, TxOut, Txid};
+    use bitcoin::{consensus::serialize, Transaction, TxIn, TxOut, Txid, Witness};
     use rgb_pq_chain::{BtqChainBackend, ChainTip};
     use rgb_pq_seal::{
         BtqChainId, BtqOutpoint, BtqTxid, CommitmentLocator, ConfirmationPolicy, PqSigAlgo,
     };
 
+    const PUBKEY: [u8; 1312] = [0x42; 1312];
+
+    fn pq_leaf() -> Vec<u8> {
+        PqSigAlgo::Dilithium2
+            .canonical_pkh_leaf(&PUBKEY)
+            .expect("Dilithium2 key length")
+    }
+
+    fn pq_witness(leaf: &[u8], control: &[u8]) -> Witness {
+        let mut sig = vec![0x42; PqSigAlgo::Dilithium2.sig_len()];
+        sig.push(0x01);
+        Witness::from_slice(&[sig.as_slice(), &PUBKEY, leaf, control])
+    }
+
     fn seal() -> BtqP2mrSeal {
+        let leaf_hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, &pq_leaf());
         BtqP2mrSeal::new(
             BtqChainId::BitcoinQuantumRegtest,
             BtqOutpoint::new(BtqTxid::from_bytes([0x11; 32]), 0),
-            [0x22; 32],
-            [0x33; 32],
+            leaf_hash,
+            leaf_hash,
             PqSigAlgo::Dilithium2,
             CommitmentLocator::OpretFirst,
             ConfirmationPolicy::OneConf,
@@ -620,6 +707,7 @@ mod tests {
                 .into_iter()
                 .map(|previous_output| TxIn {
                     previous_output,
+                    witness: pq_witness(&pq_leaf(), &[0xc1]),
                     ..TxIn::default()
                 })
                 .collect(),
@@ -641,6 +729,13 @@ mod tests {
                 time: 0,
             },
         }
+    }
+
+    fn with_witness(mut spend: BtqTx, input_index: usize, witness: Witness) -> BtqTx {
+        let mut tx = spend.decode().unwrap();
+        tx.input[input_index].witness = witness;
+        spend.raw = serialize(&tx);
+        spend
     }
 
     fn spent_backend(seal: &BtqP2mrSeal, spend: BtqTx) -> FakeBackend {
@@ -802,13 +897,19 @@ mod tests {
     }
 
     #[test]
-    fn verify_commitment_found() {
+    fn verify_commitment_found_only_for_the_expected_transition() {
         let seal = seal();
         let mpc = [0xa5; 32];
         let payload = RgbPqCommitment::new(&seal, mpc).encode();
         let spk = build_opret(&payload);
-        let scan = verify_commitment_in_outputs(&seal, [(0u32, spk.as_slice())]).unwrap();
+        let scan = verify_commitment_in_outputs(&seal, [(0u32, spk.as_slice())], mpc).unwrap();
         assert!(matches!(scan, CommitmentScan::Found));
+        let error =
+            verify_commitment_in_outputs(&seal, [(0u32, spk.as_slice())], [0x5a; 32]).unwrap_err();
+        assert!(matches!(
+            error,
+            RgbPqError::Commitment(CommitmentError::TransitionMismatch { .. })
+        ));
     }
 
     #[test]
@@ -818,7 +919,8 @@ mod tests {
         other.chain_id = BtqChainId::BitcoinQuantumTestnet;
         let payload = RgbPqCommitment::new(&other, [0xa5; 32]).encode();
         let spk = build_opret(&payload);
-        let scan = verify_commitment_in_outputs(&seal, [(0u32, spk.as_slice())]).unwrap();
+        let scan =
+            verify_commitment_in_outputs(&seal, [(0u32, spk.as_slice())], [0xa5; 32]).unwrap();
         assert!(matches!(scan, CommitmentScan::WrongChain));
     }
 
@@ -828,9 +930,12 @@ mod tests {
         let payload = RgbPqCommitment::new(&seal, [0xa5; 32]).encode();
         let a = build_opret(&payload);
         let b = build_opret(&payload);
-        let scan =
-            verify_commitment_in_outputs(&seal, [(0u32, a.as_slice()), (1u32, b.as_slice())])
-                .unwrap();
+        let scan = verify_commitment_in_outputs(
+            &seal,
+            [(0u32, a.as_slice()), (1u32, b.as_slice())],
+            [0xa5; 32],
+        )
+        .unwrap();
         assert!(matches!(scan, CommitmentScan::Duplicate));
     }
 
@@ -869,6 +974,148 @@ mod tests {
     }
 
     #[test]
+    fn resolver_requires_canonical_ownership_on_the_matching_input() {
+        let seal = seal();
+        let target = seal.outpoint.to_bitcoin().unwrap();
+        let other = OutPoint::new(target.txid, target.vout + 1);
+        let commitment = build_opret(&RgbPqCommitment::new(&seal, [0xa5; 32]).encode());
+        let spend = spending_tx([other, target], vec![commitment]);
+        let mut wrong_sighash = pq_witness(&pq_leaf(), &[0xc1]).to_vec();
+        *wrong_sighash[0].last_mut().unwrap() = 0x02;
+        let mut wrong_pubkey = pq_witness(&pq_leaf(), &[0xc1]).to_vec();
+        wrong_pubkey[1][0] ^= 1;
+        for witness in [
+            Witness::new(),
+            pq_witness(&pq_leaf(), &[0xc0]),
+            pq_witness(&pq_leaf(), &[0xc3]),
+            Witness::from_slice(&wrong_sighash),
+            Witness::from_slice(&wrong_pubkey),
+        ] {
+            let backend = spent_backend(&seal, with_witness(spend.clone(), 1, witness));
+            assert_invalid(
+                SealResolver::new(&backend).resolve(&seal).unwrap(),
+                InvalidSealCloseReason::WrongOwnershipPath,
+            );
+        }
+        let mut wrong_algo = seal.clone();
+        wrong_algo.owner_algo = PqSigAlgo::Dilithium5;
+        let backend = spent_backend(&wrong_algo, spend);
+        assert_invalid(
+            SealResolver::new(&backend).resolve(&wrong_algo).unwrap(),
+            InvalidSealCloseReason::WrongOwnershipPath,
+        );
+    }
+
+    #[test]
+    fn resolver_accepts_a_btq_annex_within_the_witness_budget() {
+        let seal = seal();
+        let mpc = [0xa5; 32];
+        let commitment = build_opret(&RgbPqCommitment::new(&seal, mpc).encode());
+        let spend = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![commitment]);
+        let mut witness = pq_witness(&pq_leaf(), &[0xc1]);
+        witness.push([0x50, 0x01]);
+        let limits = VerifyLimits {
+            max_witness_size: witness.size() - 1,
+            ..VerifyLimits::DEFAULT
+        };
+        let backend = spent_backend(&seal, with_witness(spend, 0, witness));
+        assert!(matches!(
+            SealResolver::new(&backend)
+                .with_expected_mpc(mpc)
+                .resolve(&seal)
+                .unwrap(),
+            SealState::ClosedValid { .. }
+        ));
+        assert!(matches!(
+            SealResolver::with_limits(&backend, limits)
+                .with_expected_mpc(mpc)
+                .resolve(&seal)
+                .unwrap(),
+            SealState::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn resolver_never_validates_a_close_without_the_expected_transition() {
+        // The close is canonical and carries a well-formed seal-bound
+        // commitment. Without the transition to compare it with, the
+        // commitment does not show which state was committed.
+        let seal = seal();
+        let mpc = [0xa5; 32];
+        let commitment = build_opret(&RgbPqCommitment::new(&seal, mpc).encode());
+        let spend = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![commitment]);
+        let backend = spent_backend(&seal, spend);
+        assert_invalid(
+            SealResolver::new(&backend).resolve(&seal).unwrap(),
+            InvalidSealCloseReason::Commitment(CommitmentError::Unauthenticated),
+        );
+        assert!(matches!(
+            SealResolver::new(&backend)
+                .with_expected_mpc(mpc)
+                .resolve(&seal)
+                .unwrap(),
+            SealState::ClosedValid { .. }
+        ));
+    }
+
+    #[test]
+    fn resolver_rejects_non_pq_leaves_and_extra_branches() {
+        // Every seal below is labelled Dilithium2, the on-chain root matches
+        // the seal, and the commitment is the expected one. The spend is
+        // rejected because the tree does not prove exclusive Dilithium
+        // ownership, whatever BTQ consensus thinks of the spend itself.
+        let mpc = [0xa5; 32];
+        let pq_hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, &pq_leaf());
+        let op_true = [0x51];
+        let op_true_hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, &op_true);
+        let mut secp_pkh = pq_leaf();
+        *secp_pkh.last_mut().unwrap() = 0xac; // OP_CHECKSIG
+                                              // Control blocks: the sibling of the Dilithium leaf is OP_TRUE, and
+                                              // the other way around.
+        let mut pq_control = vec![0xc1];
+        pq_control.extend(op_true_hash);
+        let mut op_true_control = vec![0xc1];
+        op_true_control.extend(pq_hash);
+
+        // A single non-PQ leaf; the witness spends it without any key.
+        fn single_leaf(leaf: &[u8]) -> (BtqP2mrSeal, Witness) {
+            let mut seal = seal();
+            let hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, leaf);
+            seal.script_leaf_hash = hash;
+            seal.p2mr_root = hash;
+            let witness = Witness::from_slice(&[leaf, &[0xc1]]);
+            (seal, witness)
+        }
+        // {Dilithium leaf, OP_TRUE leaf}.
+        let mut branched = seal();
+        branched.p2mr_root = compute_tapbranch_hash(&pq_hash, &op_true_hash);
+
+        for (seal, witness) in [
+            single_leaf(&op_true),
+            single_leaf(&secp_pkh),
+            // The owner's own Dilithium spend reveals the extra branch.
+            (branched.clone(), pq_witness(&pq_leaf(), &pq_control)),
+            (
+                branched.clone(),
+                Witness::from_slice(&[op_true.as_slice(), op_true_control.as_slice()]),
+            ),
+            // A single-leaf tree "proved" with a sibling.
+            (seal(), pq_witness(&pq_leaf(), &pq_control)),
+        ] {
+            let commitment = build_opret(&RgbPqCommitment::new(&seal, mpc).encode());
+            let spend = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![commitment]);
+            let backend = spent_backend(&seal, with_witness(spend, 0, witness));
+            assert_invalid(
+                SealResolver::new(&backend)
+                    .with_expected_mpc(mpc)
+                    .resolve(&seal)
+                    .unwrap(),
+                InvalidSealCloseReason::WrongOwnershipPath,
+            );
+        }
+    }
+
+    #[test]
     fn resolver_rejects_invalid_opret_commitments() {
         let seal = seal();
         let mut payload = RgbPqCommitment::new(&seal, [0xa5; 32]);
@@ -894,7 +1141,10 @@ mod tests {
                 &seal,
                 spending_tx([seal.outpoint.to_bitcoin().unwrap()], outputs),
             );
-            let state = SealResolver::new(&backend).resolve(&seal).unwrap();
+            let state = SealResolver::new(&backend)
+                .with_expected_mpc([0xa5; 32])
+                .resolve(&seal)
+                .unwrap();
             let SealState::ClosedInvalid {
                 reason: InvalidSealCloseReason::Commitment(error),
                 ..
@@ -923,7 +1173,7 @@ mod tests {
         let standard_dbc = build_opret(&[0xa5; 32]);
         let rgb_pq = build_opret(&RgbPqCommitment::new(&seal, [0xa5; 32]).encode());
         let backend = spent_backend(&seal, spending_tx([input], vec![standard_dbc, rgb_pq]));
-        let resolver = SealResolver::new(&backend);
+        let resolver = SealResolver::new(&backend).with_expected_mpc([0xa5; 32]);
         assert!(matches!(
             resolver.resolve(&seal).unwrap(),
             SealState::ClosedInvalid { .. }
@@ -944,6 +1194,7 @@ mod tests {
         };
         assert!(matches!(
             SealResolver::with_limits(&backend, limits)
+                .with_expected_mpc([0xa5; 32])
                 .resolve(&seal)
                 .unwrap(),
             SealState::Unknown { .. }
@@ -958,7 +1209,7 @@ mod tests {
         let seal = seal();
         let huge: Vec<(u32, Vec<u8>)> = (0..100_000u32).map(|i| (i, vec![0x6a, 0x00])).collect();
         let refs: Vec<(u32, &[u8])> = huge.iter().map(|(v, s)| (*v, s.as_slice())).collect();
-        let res = verify_commitment_in_outputs(&seal, refs);
+        let res = verify_commitment_in_outputs(&seal, refs, [0xa5; 32]);
         assert!(res.is_err(), "huge scan window must be rejected");
     }
 
@@ -969,7 +1220,7 @@ mod tests {
         let mut huge = vec![0x6a, 0x4c];
         huge.push(0xff);
         huge.extend_from_slice(&[0u8; 255]);
-        let res = verify_commitment_in_outputs(&seal, [(0u32, huge.as_slice())]);
+        let res = verify_commitment_in_outputs(&seal, [(0u32, huge.as_slice())], [0xa5; 32]);
         assert!(res.is_err(), "oversized output must be rejected");
     }
 
@@ -1012,7 +1263,6 @@ mod tests {
     fn resolver_p2mr_ret_branches_correctly() {
         // A p2mr-ret seal with an unspent output → OpenUnspent.
         // The resolver must NOT scan for OP_RETURN (which would be Missing).
-        let pq_leaf = vec![0x51u8];
         let mut seal = seal();
         seal.commitment_locator = CommitmentLocator::P2mrRetLeaf;
         let b = FakeBackend {
@@ -1020,67 +1270,54 @@ mod tests {
             out: Some(p2mr_output(&seal, false)),
             spend: None,
         };
-        let r = SealResolver::new(&b).with_pq_leaf(pq_leaf);
-        let state = r.resolve(&seal).unwrap();
+        let state = SealResolver::new(&b).resolve(&seal).unwrap();
         assert_eq!(state, SealState::OpenUnspent);
     }
 
     #[test]
     fn resolver_p2mr_ret_checks_the_expected_mpc_leaf() {
-        let pq = [0x51];
+        let pq = pq_leaf();
         let mpc = [0xb9; 32];
         let mut seal = seal();
         seal.commitment_locator = CommitmentLocator::P2mrRetLeaf;
-        seal.script_leaf_hash = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, &pq);
         let spend = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![vec![0x51]]);
+        let witness_for = |chain, mpc| {
+            let sibling = commitment_leaf_script(chain, mpc);
+            let mut control = vec![0xc1];
+            control.extend(compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, &sibling));
+            pq_witness(&pq, &control)
+        };
         let root_for =
             |chain, mpc| rgb_pq_commit::build_p2mr_ret_tree_for_seal(chain, mpc, &pq).root;
         seal.p2mr_root = root_for(seal.chain_id, mpc);
+        let spend = with_witness(spend, 0, witness_for(seal.chain_id, mpc));
         let backend = spent_backend(&seal, spend.clone());
-        let resolver = SealResolver::new(&backend);
-        assert!(matches!(
-            resolver.with_expected_mpc(mpc).resolve(&seal).unwrap(),
-            SealState::ClosedInvalid {
-                reason: InvalidSealCloseReason::Commitment(CommitmentError::Malformed(_)),
-                ..
-            }
-        ));
-        assert!(matches!(
-            SealResolver::new(&backend)
-                .with_pq_leaf(pq.to_vec())
-                .resolve(&seal)
-                .unwrap(),
-            SealState::ClosedInvalid {
-                reason: InvalidSealCloseReason::Commitment(CommitmentError::Missing(_)),
-                ..
-            }
-        ));
+        assert_invalid(
+            SealResolver::new(&backend).resolve(&seal).unwrap(),
+            InvalidSealCloseReason::Commitment(CommitmentError::Unauthenticated),
+        );
         assert_invalid(
             SealResolver::new(&backend)
                 .with_pq_leaf(vec![0x52])
                 .with_expected_mpc(mpc)
                 .resolve(&seal)
                 .unwrap(),
-            CommitmentError::WrongSeal.into(),
+            InvalidSealCloseReason::WrongOwnershipPath,
         );
-        let resolver = SealResolver::new(&backend)
-            .with_pq_leaf(pq.to_vec())
-            .with_expected_mpc(mpc);
+        let resolver = SealResolver::new(&backend).with_expected_mpc(mpc);
         assert!(matches!(
             resolver.resolve(&seal).unwrap(),
             SealState::ClosedValid { .. }
         ));
 
-        for wrong_root in [
-            root_for(seal.chain_id, [0x42; 32]),
-            root_for(BtqChainId::BitcoinQuantumTestnet, mpc),
-            seal.script_leaf_hash,
+        for (chain, other_mpc) in [
+            (seal.chain_id, [0x42; 32]),
+            (BtqChainId::BitcoinQuantumTestnet, mpc),
         ] {
-            seal.p2mr_root = wrong_root;
-            let backend = spent_backend(&seal, spend.clone());
-            let resolver = SealResolver::new(&backend)
-                .with_pq_leaf(pq.to_vec())
-                .with_expected_mpc(mpc);
+            seal.p2mr_root = root_for(chain, other_mpc);
+            let spend = with_witness(spend.clone(), 0, witness_for(chain, other_mpc));
+            let backend = spent_backend(&seal, spend);
+            let resolver = SealResolver::new(&backend).with_expected_mpc(mpc);
             assert!(matches!(
                 resolver.resolve(&seal).unwrap(),
                 SealState::ClosedInvalid {
@@ -1089,6 +1326,22 @@ mod tests {
                 }
             ));
         }
+
+        let unexpected_sibling = compute_tapleaf_hash(P2MR_COMMITMENT_LEAF_VERSION, &[0x51]);
+        let mut control = vec![0xc1];
+        control.extend(unexpected_sibling);
+        seal.p2mr_root = compute_tapbranch_hash(&seal.script_leaf_hash, &unexpected_sibling);
+        let backend = spent_backend(&seal, with_witness(spend, 0, pq_witness(&pq, &control)));
+        assert!(matches!(
+            SealResolver::new(&backend)
+                .with_expected_mpc(mpc)
+                .resolve(&seal)
+                .unwrap(),
+            SealState::ClosedInvalid {
+                reason: InvalidSealCloseReason::Commitment(CommitmentError::Malformed(_)),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1099,7 +1352,10 @@ mod tests {
         let spend = spending_tx([seal.outpoint.to_bitcoin().unwrap()], vec![commitment]);
         let backend = spent_backend(&seal, spend);
         assert!(matches!(
-            SealResolver::new(&backend).resolve(&seal).unwrap(),
+            SealResolver::new(&backend)
+                .with_expected_mpc([0xa5; 32])
+                .resolve(&seal)
+                .unwrap(),
             SealState::ReorgRisk {
                 confirmations: 1,
                 required: 6,

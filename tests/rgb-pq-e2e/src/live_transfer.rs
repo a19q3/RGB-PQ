@@ -7,11 +7,16 @@ use bitcoin::script::Builder;
 use bitcoin::{Amount, OutPoint, Transaction, TxOut, Witness};
 use rgb_pq_chain::BtqRpcClient;
 use rgb_pq_commit::{
-    build_p2mr_ret_tree_for_seal, embed_opret_commitment, tree_json, MpcCommitment,
+    build_p2mr_ret_tree_for_seal, compute_tapbranch_hash, embed_opret_commitment, tree_json,
+    MpcCommitment,
 };
+use rgb_pq_core::{CommitmentError, InvalidSealCloseReason};
 use rgb_pq_resolver::{BtqWitnessResolver, SealResolver, SealState};
-use rgb_pq_rgb::{chain_net_for, issue_and_import, load_nia_kit, transfer_nia_btq, DemoAssetSpec};
-use rgb_pq_seal::{CommitmentLocator, PqSigAlgo};
+use rgb_pq_rgb::{
+    accept_pq_transfer, chain_net_for, issue_and_import, load_nia_kit, transfer_nia_btq,
+    DemoAssetSpec, PqSealProof,
+};
+use rgb_pq_seal::{BtqOutpoint, BtqP2mrSeal, CommitmentLocator, PqSigAlgo};
 use rgb_pq_tx::commit::append_opret_commitment;
 use rgb_pq_tx::{compute_tapleaf_hash, seal_from_p2mr, single_leaf_tree, BtqTxOps};
 use rgbcore::commit_verify::{mpc, CommitId, TryCommitVerify};
@@ -39,7 +44,8 @@ fn run_transfer(client: &mut BtqRpcClient, precommitment: Option<MpcCommitment>)
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    create_wallet(client, &format!("rgbpq-recipient-{suffix}"));
+    let recipient_wallet = format!("rgbpq-recipient-{suffix}");
+    create_wallet(client, &recipient_wallet);
     let (_, recipient_leaf) = BtqTxOps::new(client)
         .new_dilithium_pkh_leaf()
         .expect("recipient Dilithium2 key");
@@ -154,9 +160,7 @@ fn run_transfer(client: &mut BtqRpcClient, precommitment: Option<MpcCommitment>)
     let close = ops.broadcast(&signed).expect("broadcast RGB close");
     ops.generate(1, miner).expect("confirm RGB close");
     let close_id = close.parse().expect("close txid");
-    let resolver = SealResolver::new(client)
-        .with_pq_leaf(leaf)
-        .with_expected_mpc(precommitment.unwrap_or(mpc));
+    let resolver = SealResolver::new(client).with_expected_mpc(precommitment.unwrap_or(mpc));
     let resolved = resolver
         .resolve_with_spending_txid(&seal, close_id)
         .expect("resolve seal");
@@ -187,23 +191,70 @@ fn run_transfer(client: &mut BtqRpcClient, precommitment: Option<MpcCommitment>)
         )
         .expect("export RGB transfer consignment");
 
+    client.set_wallet(Some(&recipient_wallet));
     let receiver_kit = load_nia_kit(&kit).expect("recipient's trusted NIA kit");
     let validation = ValidationConfig {
         chain_net,
         trusted_typesystem: receiver_kit.types.clone(),
         ..Default::default()
     };
-    let rgb_resolver = BtqWitnessResolver::new(client, client.chain());
-    let transfer = consignment
-        .validate(&rgb_resolver, &validation)
-        .expect("validate RGB transfer");
     let mut receiver = Stock::in_memory();
     receiver
         .import_kit(receiver_kit)
         .expect("import recipient's NIA kit");
-    receiver
-        .accept_transfer(transfer, rgb_resolver)
-        .expect("accept RGB transfer");
+    let mut unrelated_seal = seal.clone();
+    unrelated_seal.outpoint = BtqOutpoint::from_bitcoin(recipient_out);
+    let mut wrong_leaf = seal.clone();
+    wrong_leaf.script_leaf_hash[0] ^= 1;
+    for proof in [None, Some(&unrelated_seal), Some(&wrong_leaf)] {
+        let proof = proof.map(|seal| PqSealProof {
+            seal,
+            p2mr_ret_precommitment: precommitment,
+        });
+        assert!(accept_pq_transfer(
+            &mut receiver,
+            consignment.clone(),
+            proof.as_slice(),
+            client,
+            &validation,
+        )
+        .is_err());
+        assert!(receiver.contract_state(contract_id).is_err());
+    }
+    let proof = PqSealProof {
+        seal: &seal,
+        p2mr_ret_precommitment: precommitment,
+    };
+    let mut invalid_consignment = consignment.clone();
+    invalid_consignment.transfer = false;
+    assert!(accept_pq_transfer(
+        &mut receiver,
+        invalid_consignment,
+        std::slice::from_ref(&proof),
+        client,
+        &validation,
+    )
+    .is_err());
+    assert!(receiver.contract_state(contract_id).is_err());
+    // Extra or duplicated proofs are rejected too: the proofs must match the
+    // consumed outpoints exactly.
+    let unrelated = PqSealProof {
+        seal: &unrelated_seal,
+        p2mr_ret_precommitment: precommitment,
+    };
+    for proofs in [[proof, unrelated], [proof, proof]] {
+        assert!(accept_pq_transfer(
+            &mut receiver,
+            consignment.clone(),
+            &proofs,
+            client,
+            &validation,
+        )
+        .is_err());
+    }
+    assert!(receiver.contract_state(contract_id).is_err());
+    accept_pq_transfer(&mut receiver, consignment, &[proof], client, &validation)
+        .expect("verify consumed PQ seals and accept the RGB transfer");
     let state = receiver
         .contract_state(contract_id)
         .expect("received RGB state");
@@ -217,7 +268,137 @@ fn run_transfer(client: &mut BtqRpcClient, precommitment: Option<MpcCommitment>)
     steps + 1
 }
 
-fn create_wallet(client: &mut BtqRpcClient, name: &str) {
+/// Consensus-valid closes of outputs that are not exclusively Dilithium-owned
+/// must never pass as PQ seals, however the seal is labelled. This is the
+/// known counterexample on a real node: a tree with a Dilithium leaf next to
+/// an `OP_TRUE` leaf.
+pub fn run_live_non_pq_rejection_flow(client: &mut BtqRpcClient) -> usize {
+    let mut steps = 0;
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    create_wallet(client, &format!("rgbpq-mixed-{suffix}"));
+    let ops = BtqTxOps::new(client);
+    let miner = client.call("getnewaddress", &[]).expect("mining address");
+    let miner = miner.as_str().expect("mining address string");
+    ops.generate(110, miner).expect("mature funds");
+
+    let (_, leaf_hex) = ops.new_dilithium_pkh_leaf().expect("Dilithium2 key");
+    let pq_hash = compute_tapleaf_hash(&hex::decode(&leaf_hex).expect("leaf hex"));
+    let op_true = [0x51];
+    let op_true_hash = compute_tapleaf_hash(&op_true);
+    // Control block for the OP_TRUE leaf: its sibling is the Dilithium leaf.
+    let mut op_true_control = vec![0xc1];
+    op_true_control.extend(pq_hash);
+    let tree = tree_json(&leaf_hex, "51");
+    let root = compute_tapbranch_hash(&pq_hash, &op_true_hash);
+    let mpc = [0xa5; 32];
+    let resolver = SealResolver::new(client).with_expected_mpc(mpc);
+
+    // 1. The seal is labelled Dilithium2, yet anyone can close it through the
+    //    OP_TRUE leaf: no key and no signature.
+    let mixed = ops
+        .create_fund_p2mr_tree(tree.clone(), 0.5, "mixed-branch")
+        .expect("fund mixed-branch P2MR");
+    assert_eq!(mixed.merkle_root_hex, hex::encode(root));
+    ops.generate(1, miner).expect("confirm funding");
+    let outpoint = p2mr_outpoint(client, &mixed.funding_txid, &mixed.script_pubkey_hex);
+    let mut seal = seal_from_p2mr(
+        client.chain(),
+        &mixed,
+        outpoint.vout,
+        pq_hash,
+        PqSigAlgo::Dilithium2,
+    )
+    .expect("seal labelled Dilithium2");
+    let unsigned = unsigned_opret_close(&ops, &mixed.p2mr_id, &mut seal, miner, mpc);
+    let mut tx: Transaction =
+        deserialize(&hex::decode(&unsigned).unwrap()).expect("decode unsigned close");
+    tx.input
+        .iter_mut()
+        .find(|input| input.previous_output == outpoint)
+        .expect("mixed-branch input")
+        .witness = Witness::from_slice(&[op_true.as_slice(), op_true_control.as_slice()]);
+    let anyone = ops
+        .broadcast(&hex::encode(serialize(&tx)))
+        .expect("BTQ accepts the OP_TRUE close");
+    ops.generate(1, miner).expect("confirm OP_TRUE close");
+    assert_eq!(
+        invalid_close(&resolver, &seal, &anyone),
+        InvalidSealCloseReason::WrongOwnershipPath
+    );
+    steps += 1;
+
+    // 2. The owner's own Dilithium spend of the same tree still reveals the
+    //    extra branch, so the output is not exclusively Dilithium-owned.
+    let mixed = ops
+        .create_fund_p2mr_tree(tree, 0.5, "mixed-branch-owner")
+        .expect("fund second mixed-branch P2MR");
+    ops.generate(1, miner).expect("confirm funding");
+    let outpoint = p2mr_outpoint(client, &mixed.funding_txid, &mixed.script_pubkey_hex);
+    seal.outpoint = BtqOutpoint::from_bitcoin(outpoint);
+    let unsigned = unsigned_opret_close(&ops, &mixed.p2mr_id, &mut seal, miner, mpc);
+    let signed = ops
+        .sign_p2mr_tx(&unsigned, &mixed.p2mr_id)
+        .expect("sign through the Dilithium leaf");
+    let owner = ops.broadcast(&signed).expect("broadcast Dilithium close");
+    ops.generate(1, miner).expect("confirm Dilithium close");
+    assert_eq!(
+        invalid_close(&resolver, &seal, &owner),
+        InvalidSealCloseReason::WrongOwnershipPath
+    );
+    steps += 1;
+
+    // 3. Relabelling the tree as P2MR-ret does not authenticate it: the
+    //    sibling is the OP_TRUE leaf, not the expected commitment leaf.
+    seal.commitment_locator = CommitmentLocator::P2mrRetLeaf;
+    assert!(matches!(
+        invalid_close(&resolver, &seal, &owner),
+        InvalidSealCloseReason::Commitment(CommitmentError::Malformed(_))
+    ));
+    steps += 1;
+
+    println!(
+        "[e2e-pq] BTQ confirmed closes {anyone} and {owner} of a {{Dilithium, OP_TRUE}} tree; the resolver rejects both as PQ seals"
+    );
+    steps
+}
+
+/// Create an unsigned close of `seal` that carries the RGB-PQ Opret
+/// commitment to `mpc`, and point the seal's locator at it.
+pub(crate) fn unsigned_opret_close(
+    ops: &BtqTxOps,
+    p2mr_id: &str,
+    seal: &mut BtqP2mrSeal,
+    dest: &str,
+    mpc: MpcCommitment,
+) -> String {
+    let (unsigned, _, _) = ops
+        .create_p2mr_spend(p2mr_id, dest, 0.2, 0.0001)
+        .expect("create P2MR spend");
+    let tx: Transaction =
+        deserialize(&hex::decode(&unsigned).unwrap()).expect("decode unsigned spend");
+    seal.commitment_locator = CommitmentLocator::OpretVout(tx.output.len() as u32);
+    append_opret_commitment(&unsigned, seal, mpc).expect("embed RGB-PQ payload")
+}
+
+/// Resolve a close that must be invalid and return the reason.
+pub(crate) fn invalid_close(
+    resolver: &SealResolver<BtqRpcClient>,
+    seal: &BtqP2mrSeal,
+    close: &str,
+) -> InvalidSealCloseReason {
+    let state = resolver
+        .resolve_with_spending_txid(seal, close.parse().expect("close txid"))
+        .expect("resolve close");
+    let SealState::ClosedInvalid { reason, .. } = state else {
+        panic!("close {close} must not be a valid PQ seal, got {state:?}");
+    };
+    reason
+}
+
+pub(crate) fn create_wallet(client: &mut BtqRpcClient, name: &str) {
     client.set_wallet(None);
     client
         .call("createwallet", &[name.into()])
@@ -225,7 +406,7 @@ fn create_wallet(client: &mut BtqRpcClient, name: &str) {
     client.set_wallet(Some(name));
 }
 
-fn p2mr_outpoint(client: &BtqRpcClient, txid: &str, script: &str) -> OutPoint {
+pub(crate) fn p2mr_outpoint(client: &BtqRpcClient, txid: &str, script: &str) -> OutPoint {
     let tx = client
         .get_raw_tx(txid)
         .expect("funding RPC")

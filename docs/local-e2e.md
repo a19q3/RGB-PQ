@@ -32,6 +32,18 @@ This script:
 If the node cannot build or start, the script runs the offline flow and
 reports its status. Live test failures exit non-zero.
 
+The live tests share one node and `live_reorg_simulation` invalidates a
+block, which is why they run with `--test-threads=1`:
+
+| Test | Checks |
+|---|---|
+| `local_e2e_flow` | live Opret transfer plus the offline flow |
+| `live_close_with_opret_commitment` | Dilithium2 close with the RGB Opret DBC and the RGB-PQ payload; the transfer is accepted only with the matching PQ seal proof |
+| `live_p2mr_ret_commitment` | the same with a two-leaf P2MR-ret tree |
+| `live_rejects_non_pq_seal_closures` | a `{Dilithium, OP_TRUE}` tree is closed on the node through both leaves; the resolver rejects each close as a PQ seal |
+| `live_reorg_simulation` | the resolver reports `ClosedValid`, `Unconfirmed` after `invalidateblock`, then `ClosedValid` once the close is mined again |
+| `live_dilithium_rotation` | a fresh Dilithium2 key owns a new P2MR output that is closed through its PQ leaf |
+
 ## Running the offline flow only
 
 ```bash

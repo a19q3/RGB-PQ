@@ -110,7 +110,9 @@ funded + spent via the PQ leaf with the commitment leaf provably bound.
 
 - `verify_p2mr_ret(seal, mpc, pq_leaf_script)` recomputes the tree from
   `seal.chain_id` + `mpc` + the PQ leaf, and checks the root equals
-  `seal.p2mr_root`.
+  `seal.p2mr_root`. The PQ leaf must be the canonical Dilithium public-key-hash
+  leaf of `seal.owner_algo`; any other leaf is rejected as malformed, since a
+  matching root would not make the tree post-quantum.
 - `P2mrRetProof::verify_against(root)` verifies the commitment-leaf Merkle
   proof.
 - `find_commitment_in_tree(seal, leaves, root)` recovers the (chain, mpc) from
